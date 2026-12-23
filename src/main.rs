@@ -1,0 +1,38 @@
+mod clip;
+mod mp4;
+mod ring;
+
+#[cfg(windows)]
+mod app;
+#[cfg(windows)]
+mod encoder;
+#[cfg(windows)]
+mod game;
+#[cfg(windows)]
+mod video;
+
+/// Writes a line to the console and to the log file.
+#[macro_export]
+macro_rules! log {
+    ($($part:tt)*) => { $crate::write_log(format!($($part)*)) };
+}
+
+static LOG: std::sync::Mutex<Option<std::fs::File>> = std::sync::Mutex::new(None);
+
+pub fn write_log(line: String) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stdout(), "{line}");
+    if let Some(file) = LOG.lock().unwrap().as_mut() {
+        let _ = writeln!(file, "{line}");
+    }
+}
+
+fn main() {
+    #[cfg(windows)]
+    if let Err(e) = app::run() {
+        log!("erreur : {e}");
+        std::process::exit(1);
+    }
+    #[cfg(not(windows))]
+    println!("Replik ne fonctionne que sous Windows.");
+}
