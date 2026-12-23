@@ -1,9 +1,12 @@
 mod clip;
 mod mp4;
 mod ring;
+mod timeline;
 
 #[cfg(windows)]
 mod app;
+#[cfg(windows)]
+mod audio;
 #[cfg(windows)]
 mod encoder;
 #[cfg(windows)]

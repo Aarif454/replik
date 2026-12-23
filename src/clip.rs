@@ -21,7 +21,8 @@ pub struct Saved {
 
 pub enum Message {
     Packet { stream: u8, key: bool, time: i64, data: Vec<u8> },
-    Save { seconds: u32, path: std::path::PathBuf, done: Box<dyn FnOnce(io::Result<Saved>) + Send> },
+    /// Saves the `seconds` before `until`.
+    Save { seconds: u32, until: i64, path: std::path::PathBuf, done: Box<dyn FnOnce(io::Result<Saved>) + Send> },
 }
 
 #[derive(Clone)]
@@ -50,10 +51,10 @@ pub fn store(messages: Receiver<Message>, mut ring: Ring, format: Format) {
                     crate::log!("tampon : {e}");
                 }
             }
-            Message::Save { seconds, path, done } => match ring.snapshot() {
+            Message::Save { seconds, until, path, done } => match ring.snapshot() {
                 Ok(snapshot) => {
                     let (sets, format) = (sets.clone(), format.clone());
-                    std::thread::spawn(move || done(write(snapshot, &sets, &format, seconds, &path)));
+                    std::thread::spawn(move || done(write(snapshot, &sets, &format, seconds, until, &path)));
                 }
                 Err(e) => done(Err(e)),
             },
@@ -85,9 +86,16 @@ fn video_samples(video: &[Packet], fps: u32) -> Vec<Sample> {
         .collect()
 }
 
-fn write(mut snapshot: Snapshot, sets: &ParameterSets, format: &Format, seconds: u32, path: &Path) -> io::Result<Saved> {
+fn write(
+    mut snapshot: Snapshot,
+    sets: &ParameterSets,
+    format: &Format,
+    seconds: u32,
+    until: i64,
+    path: &Path,
+) -> io::Result<Saved> {
     let empty = || io::Error::other("rien a enregistrer pour l'instant");
-    let of = |id: u8| snapshot.packets.iter().filter(move |p| p.stream == id).copied().collect::<Vec<_>>();
+    let of = |id: u8| snapshot.packets.iter().filter(move |p| p.stream == id && p.time <= until).copied().collect::<Vec<_>>();
     let video = of(VIDEO);
     let first = first_frame(&video, seconds).ok_or_else(empty)?;
     let video = video[first..].to_vec();
