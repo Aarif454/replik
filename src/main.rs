@@ -1,6 +1,13 @@
+// A console would pop up next to the window.
+#![cfg_attr(windows, windows_subsystem = "windows")]
+#![cfg_attr(not(windows), allow(dead_code))]
+
 mod clip;
+mod library;
+mod logo;
 mod mp4;
 mod ring;
+mod settings;
 mod timeline;
 
 #[cfg(windows)]
@@ -12,7 +19,13 @@ mod encoder;
 #[cfg(windows)]
 mod game;
 #[cfg(windows)]
+mod system;
+#[cfg(windows)]
+mod tray;
+#[cfg(windows)]
 mod video;
+#[cfg(windows)]
+mod window;
 
 /// Writes a line to the console and to the log file.
 #[macro_export]

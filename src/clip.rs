@@ -3,7 +3,7 @@
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
 use std::path::Path;
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::mpsc::Receiver;
 
 use crate::mp4::{self, Codec, ParameterSets, Sample, Track};
 use crate::ring::{Packet, Ring, Snapshot};
@@ -61,8 +61,6 @@ pub fn store(messages: Receiver<Message>, mut ring: Ring, format: Format) {
         }
     }
 }
-
-pub type Packets = Sender<Message>;
 
 /// The last keyframe that still gives the requested length, or the oldest one.
 fn first_frame(video: &[Packet], seconds: u32) -> Option<usize> {

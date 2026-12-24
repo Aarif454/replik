@@ -1,0 +1,166 @@
+//! The user's choices, in a small text file that the window writes and the
+//! recorder watches.
+
+use std::path::{Path, PathBuf};
+
+pub const SECONDS: std::ops::RangeInclusive<u32> = 15..=300;
+
+/// Name, image height, megabits per second.
+pub const QUALITIES: [(&str, u32, u32); 3] = [("Légère", 720, 6), ("Normale", 1080, 10), ("Haute", 1440, 20)];
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Settings {
+    pub seconds: u32,
+    /// Windows virtual key code.
+    pub key: u16,
+    pub folder: PathBuf,
+    /// Percentages.
+    pub game_volume: u32,
+    pub mic: bool,
+    pub mic_volume: u32,
+    pub height: u32,
+    pub megabits: u32,
+    pub fps: u32,
+    /// Plays a sound once the clip is saved.
+    pub chime: bool,
+}
+
+impl Settings {
+    pub fn new(folder: PathBuf) -> Self {
+        Self {
+            seconds: 120,
+            key: 0x2D,
+            folder,
+            game_volume: 100,
+            mic: true,
+            mic_volume: 100,
+            height: 1080,
+            megabits: 10,
+            fps: 60,
+            chime: true,
+        }
+    }
+
+    /// Anything missing or unreadable keeps its default value.
+    pub fn parse(text: &str, folder: PathBuf) -> Self {
+        let mut s = Self::new(folder);
+        for (name, value) in text.lines().filter_map(|l| l.split_once('=')) {
+            let value = value.trim();
+            let number = |target: &mut u32, min, max| {
+                if let Ok(n) = value.parse::<u32>() {
+                    *target = n.clamp(min, max);
+                }
+            };
+            match name.trim() {
+                "duree" => number(&mut s.seconds, *SECONDS.start(), *SECONDS.end()),
+                "touche" => s.key = value.parse().unwrap_or(s.key),
+                "dossier" if !value.is_empty() => s.folder = value.into(),
+                "volume_jeu" => number(&mut s.game_volume, 0, 400),
+                "micro" => s.mic = value == "oui",
+                "volume_micro" => number(&mut s.mic_volume, 0, 400),
+                "hauteur" => number(&mut s.height, 240, 2160),
+                "debit" => number(&mut s.megabits, 1, 100),
+                "images_par_seconde" => number(&mut s.fps, 10, 240),
+                "son_de_confirmation" => s.chime = value == "oui",
+                _ => {}
+            }
+        }
+        s
+    }
+
+    pub fn text(&self) -> String {
+        let yes = |b| if b { "oui" } else { "non" };
+        format!(
+            "duree = {}\ntouche = {}\ndossier = {}\nvolume_jeu = {}\nmicro = {}\nvolume_micro = {}\n\
+             hauteur = {}\ndebit = {}\nimages_par_seconde = {}\nson_de_confirmation = {}\n",
+            self.seconds,
+            self.key,
+            self.folder.display(),
+            self.game_volume,
+            yes(self.mic),
+            self.mic_volume,
+            self.height,
+            self.megabits,
+            self.fps,
+            yes(self.chime),
+        )
+    }
+
+    pub fn load(path: &Path, folder: PathBuf) -> Self {
+        Self::parse(&std::fs::read_to_string(path).unwrap_or_default(), folder)
+    }
+
+    /// The recorder may read at any time: it must never see half a file.
+    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(folder) = path.parent() {
+            std::fs::create_dir_all(folder)?;
+        }
+        let partial = path.with_extension("part");
+        std::fs::write(&partial, self.text())?;
+        std::fs::rename(partial, path)
+    }
+
+    /// Whether going from `self` to `other` needs a new recording.
+    pub fn records_like(&self, other: &Self) -> bool {
+        let kept = |s: &Self| Self { key: 0, folder: PathBuf::new(), chime: false, ..s.clone() };
+        kept(self) == kept(other)
+    }
+
+    /// Expected size of a clip, in megabytes, with its three audio tracks.
+    pub fn clip_megabytes(&self) -> u32 {
+        (self.seconds as f64 * (self.megabits as f64 + 0.6) / 8.0).round() as u32
+    }
+}
+
+/// "45 s", "2 min", "2 min 30".
+pub fn duration(seconds: u32) -> String {
+    match (seconds / 60, seconds % 60) {
+        (0, s) => format!("{s} s"),
+        (m, 0) => format!("{m} min"),
+        (m, s) => format!("{m} min {s:02}"),
+    }
+}
+
+/// Keys that share their code with the numeric pad and differ by a flag.
+pub fn extended(key: u16) -> bool {
+    matches!(key, 0x21..=0x28 | 0x2D | 0x2E)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_is_saved_is_read_back() {
+        let s = Settings {
+            seconds: 45,
+            key: 0x77,
+            folder: "D:\\Mes clips = été".into(),
+            mic: false,
+            chime: false,
+            ..Settings::new("x".into())
+        };
+        assert_eq!(Settings::parse(&s.text(), "y".into()), s);
+    }
+
+    #[test]
+    fn a_damaged_file_falls_back_to_the_defaults() {
+        let d = Settings::new("x".into());
+        assert_eq!(Settings::parse("", "x".into()), d);
+        assert_eq!(Settings::parse("duree = beaucoup\nn'importe quoi\ntouche=\ndossier =", "x".into()), d);
+        assert_eq!(Settings::parse("duree = 99999", "x".into()).seconds, 300);
+    }
+
+    #[test]
+    fn only_some_changes_restart_the_recording() {
+        let a = Settings::new("x".into());
+        assert!(a.records_like(&Settings { key: 1, chime: false, folder: "z".into(), ..a.clone() }));
+        assert!(!a.records_like(&Settings { seconds: 30, ..a.clone() }));
+        assert!(!a.records_like(&Settings { mic: false, ..a.clone() }));
+    }
+
+    #[test]
+    fn durations_read_naturally() {
+        assert_eq!([15, 60, 150, 65].map(duration), ["15 s", "1 min", "2 min 30", "1 min 05"]);
+    }
+}

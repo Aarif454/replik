@@ -11,6 +11,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{HSTRING, PCWSTR, PWSTR};
 
+#[derive(Clone)]
 pub struct Game {
     pub window: HWND,
     pub pid: u32,
@@ -21,7 +22,7 @@ pub struct Game {
 /// Programs that often fill the screen without being games.
 const NOT_GAMES: &[&str] = &[
     "explorer", "chrome", "msedge", "firefox", "opera", "brave", "discord", "claude", "code", "antigravity", "vlc",
-    "wallpaper32", "wallpaper64", "steamwebhelper", "steam", "medal", "obs64", "applicationframehost", "lockapp",
+    "replik", "wallpaper32", "wallpaper64", "steamwebhelper", "steam", "medal", "obs64", "applicationframehost", "lockapp",
     "searchhost", "shellexperiencehost", "startmenuexperiencehost", "textinputhost", "windowsterminal", "taskmgr",
 ];
 

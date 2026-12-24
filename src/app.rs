@@ -1,42 +1,37 @@
 //! Ties everything together: watches for a game, records it, listens to the key.
 
+use std::cell::Cell;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::Arc;
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use windows::Win32::Foundation::*;
 use windows::Win32::Media::Audio::{PlaySoundW, SND_ALIAS, SND_ASYNC, SND_NODEFAULT};
 use windows::Win32::Media::MediaFoundation::{MF_VERSION, MFSTARTUP_LITE, MFStartup};
-use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree};
+use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::GetCurrentProcess;
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
-use windows::Win32::UI::Input::KeyboardAndMouse::VK_INSERT;
 use windows::Win32::UI::Input::*;
-use windows::Win32::UI::Shell::{FOLDERID_Videos, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{Result, w};
+use windows::core::{HSTRING, PCWSTR, Result, w};
 
 use crate::clip::{self, Format, Message, VIDEO};
 use crate::ring::Ring;
 use crate::video::{self, Stats};
-use crate::{audio, game, log};
+use crate::settings::{self, Settings};
+use crate::system::data_folder;
+use crate::tray::{self, Tray};
+use crate::{audio, game, log, system};
 
 struct Options {
-    seconds: u32,
-    megabits: f64,
-    fps: u32,
-    height: u32,
-    /// Percentages; 0 removes the microphone from the clips.
-    game_volume: f32,
-    mic_volume: f32,
-    folder: PathBuf,
+    settings: Settings,
     game: Option<String>,
     title: Option<String>,
     /// Test helpers: save a clip, or quit, after that many seconds of capture.
@@ -44,7 +39,15 @@ struct Options {
     quit_after: Option<u64>,
 }
 
-const HELP: &str = "replik [options]
+impl Options {
+    fn new(settings: Settings) -> Self {
+        Self { settings, game: None, title: None, clip_after: None, quit_after: None }
+    }
+}
+
+const HELP: &str = "replik               enregistreur, avec son icone pres de l'horloge
+replik --fenetre     reglages et clips
+replik [options]     essai sans icone, qui ignore les reglages enregistres
   --duree 120        secondes gardees en arriere (15 a 300)
   --debit 10         megabits par seconde
   --fps 60           images par seconde
@@ -58,52 +61,34 @@ const HELP: &str = "replik [options]
   --quitter-apres N  test : quitter apres N secondes de capture";
 
 fn options() -> std::result::Result<Options, String> {
-    let mut o = Options {
-        seconds: 120,
-        megabits: 10.0,
-        fps: 60,
-        height: 1080,
-        game_volume: 100.0,
-        mic_volume: 100.0,
-        folder: videos_folder().join("Replik"),
-        game: None,
-        title: None,
-        clip_after: None,
-        quit_after: None,
-    };
+    let mut o = Options::new(Settings::new(system::default_clips()));
+    let s = &mut o.settings;
     let mut args = std::env::args().skip(1);
     while let Some(name) = args.next() {
         let value = args.next().ok_or_else(|| HELP.to_string())?;
-        let number = || value.parse::<f64>().map_err(|_| format!("{name} attend un nombre"));
+        let number = |min, max| match value.parse::<f64>() {
+            Ok(n) => Ok(n.clamp(min, max) as u32),
+            Err(_) => Err(format!("{name} attend un nombre")),
+        };
         match name.as_str() {
-            "--duree" => o.seconds = number()?.clamp(15.0, 300.0) as u32,
-            "--debit" => o.megabits = number()?.clamp(1.0, 100.0),
-            "--fps" => o.fps = number()?.clamp(10.0, 240.0) as u32,
-            "--hauteur" => o.height = number()?.clamp(240.0, 2160.0) as u32,
-            "--son" => o.game_volume = number()?.clamp(0.0, 400.0) as f32,
-            "--micro" => o.mic_volume = number()?.clamp(0.0, 400.0) as f32,
-            "--dossier" => o.folder = value.clone().into(),
+            "--duree" => s.seconds = number(15.0, 300.0)?,
+            "--debit" => s.megabits = number(1.0, 100.0)?,
+            "--fps" => s.fps = number(10.0, 240.0)?,
+            "--hauteur" => s.height = number(240.0, 2160.0)?,
+            "--son" => s.game_volume = number(0.0, 400.0)?,
+            "--micro" => {
+                s.mic_volume = number(0.0, 400.0)?;
+                s.mic = s.mic_volume > 0;
+            }
+            "--dossier" => s.folder = value.clone().into(),
             "--jeu" => o.game = Some(value.trim_end_matches(".exe").to_string()),
             "--titre" => o.title = Some(value.clone()),
-            "--clip-apres" => o.clip_after = Some(number()? as u64),
-            "--quitter-apres" => o.quit_after = Some(number()? as u64),
+            "--clip-apres" => o.clip_after = Some(number(0.0, 1e6)? as u64),
+            "--quitter-apres" => o.quit_after = Some(number(0.0, 1e6)? as u64),
             _ => return Err(HELP.into()),
         }
     }
     Ok(o)
-}
-
-fn videos_folder() -> PathBuf {
-    unsafe {
-        let Ok(path) = SHGetKnownFolderPath(&FOLDERID_Videos, KF_FLAG_DEFAULT, None) else { return ".".into() };
-        let folder = path.to_string().unwrap_or_default();
-        CoTaskMemFree(Some(path.0 as _));
-        folder.into()
-    }
-}
-
-fn data_folder() -> PathBuf {
-    PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("Replik")
 }
 
 /// Now, in 100 ns units, on the clock shared by the video and audio captures.
@@ -135,8 +120,7 @@ fn clip_path(folder: &std::path::Path, game: &str) -> PathBuf {
 }
 
 struct Recording {
-    name: String,
-    pid: u32,
+    game: game::Game,
     stop: Arc<AtomicBool>,
     capture: JoinHandle<()>,
     sound: JoinHandle<()>,
@@ -146,21 +130,19 @@ struct Recording {
 }
 
 impl Recording {
-    fn start(game: game::Game, o: &Options, epoch: i64) -> std::io::Result<Self> {
-        let folder = data_folder();
-        std::fs::create_dir_all(&folder)?;
-        let bitrate = (o.megabits * 1e6) as u32;
+    fn start(game: game::Game, s: &Settings, epoch: i64, buffer: &std::path::Path) -> std::io::Result<Self> {
+        let bitrate = s.megabits * 1_000_000;
         // Room for the peaks, plus half a minute that a save can read in peace.
-        let capacity = bitrate as u64 / 8 * (o.seconds as u64 + 30) * 3 / 2;
-        let ring = Ring::create(&folder.join("tampon.bin"), capacity, (o.seconds as i64 + 5) * 10_000_000)?;
+        let capacity = bitrate as u64 / 8 * (s.seconds as u64 + 30) * 3 / 2;
+        let ring = Ring::create(buffer, capacity, (s.seconds as i64 + 5) * 10_000_000)?;
         let (packets, received) = channel();
         let stop = Arc::new(AtomicBool::new(false));
         let stats = Arc::new(Stats::default());
         log!("jeu : {} (pid {})", game.name, game.pid);
 
         let sound_config = audio::Config {
-            game_volume: o.game_volume / 100.0,
-            mic_volume: (o.mic_volume > 0.0).then_some(o.mic_volume / 100.0),
+            game_volume: s.game_volume as f32 / 100.0,
+            mic_volume: s.mic.then_some(s.mic_volume as f32 / 100.0),
             bitrate: 192_000,
         };
         let tracks = sound_config.tracks();
@@ -177,7 +159,7 @@ impl Recording {
             }
         })?;
 
-        let config = video::Config { fps: o.fps, height: o.height, bitrate };
+        let config = video::Config { fps: s.fps, height: s.height, bitrate };
         let (sender, flag, shared) = (packets.clone(), stop.clone(), stats.clone());
         let window = game.window.0 as isize;
         let capture = std::thread::Builder::new().name("capture".into()).spawn(move || {
@@ -198,24 +180,27 @@ impl Recording {
                 log!("capture arretee : {e}");
             }
         })?;
-        Ok(Self { name: game.name, pid: game.pid, stop, capture, sound, packets, stats, started: Instant::now() })
+        Ok(Self { game, stop, capture, sound, packets, stats, started: Instant::now() })
     }
 
-    fn save(&self, o: &Options, epoch: i64) {
+    fn save(&self, s: &Settings, epoch: i64) {
         let asked = Instant::now();
-        let path = clip_path(&o.folder, &self.name);
+        let path = clip_path(&s.folder, &self.game.name);
         let shown = path.display().to_string();
+        let chime = s.chime;
         let done = move |result: std::io::Result<clip::Saved>| match result {
             Ok(s) => {
                 let took = asked.elapsed().as_millis();
                 log!("clip : {shown} | {:.1} s | {:.1} Mo | pret en {took} ms", s.seconds, s.bytes as f64 / 1e6);
-                unsafe {
-                    let _ = PlaySoundW(w!("SystemAsterisk"), None, SND_ALIAS | SND_ASYNC | SND_NODEFAULT);
+                if chime {
+                    unsafe {
+                        let _ = PlaySoundW(w!("SystemAsterisk"), None, SND_ALIAS | SND_ASYNC | SND_NODEFAULT);
+                    }
                 }
             }
             Err(e) => log!("clip impossible : {e}"),
         };
-        let message = Message::Save { seconds: o.seconds, until: now() - epoch, path, done: Box::new(done) };
+        let message = Message::Save { seconds: s.seconds, until: now() - epoch, path, done: Box::new(done) };
         let packets = self.packets.clone();
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(audio::SETTLE_MS));
@@ -227,13 +212,17 @@ impl Recording {
         self.stop.store(true, Relaxed);
         let _ = self.capture.join();
         let _ = self.sound.join();
-        log!("fin de la capture de {}", self.name);
+        log!("fin de la capture de {}", self.game.name);
     }
 }
 
 thread_local! {
-    static PRESSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static KEY: Cell<u16> = const { Cell::new(0) };
+    static PRESSED: Cell<bool> = const { Cell::new(false) };
+    static HELD: Cell<bool> = const { Cell::new(false) };
+    static CLICK: Cell<Option<u32>> = const { Cell::new(None) };
+    /// Sent by Windows when the taskbar restarts and forgets every icon.
+    static TASKBAR: Cell<u32> = const { Cell::new(0) };
 }
 
 /// Raw input only listens: the game still receives the key.
@@ -252,7 +241,8 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: 
             if read != u32::MAX && input.header.dwType == RIM_TYPEKEYBOARD.0 {
                 let key = input.data.keyboard;
                 // E0 tells the real Insert key from the numeric pad's 0.
-                if key.VKey == VK_INSERT.0 && key.Flags & RI_KEY_E0 as u16 != 0 {
+                let e0 = key.Flags & RI_KEY_E0 as u16 != 0;
+                if key.VKey == KEY.get() && (e0 || !settings::extended(key.VKey)) {
                     let down = key.Flags & RI_KEY_BREAK as u16 == 0;
                     if down && !HELD.replace(down) {
                         PRESSED.set(true);
@@ -260,64 +250,149 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: 
                     HELD.set(down);
                 }
             }
+        } else if message == tray::MESSAGE {
+            CLICK.set(Some(l.0 as u32));
+        } else if message == TASKBAR.get() && message != 0 {
+            CLICK.set(Some(message));
+        } else if message == WM_CLOSE {
+            // Asked from outside, by an update for instance: end properly.
+            CLICK.set(Some(message));
+            return LRESULT(0);
         }
         DefWindowProcW(window, message, w, l)
     }
 }
 
-unsafe fn listen_to_keyboard() -> Result<HWND> {
+/// A window nobody sees: it receives the key and the clicks on the icon, and
+/// its title tells the other window what is being recorded.
+unsafe fn hidden_window(class: &HSTRING) -> Result<HWND> {
     unsafe {
         let instance = GetModuleHandleW(None)?;
-        let class = WNDCLASSW {
+        let about = WNDCLASSW {
             lpfnWndProc: Some(window_proc),
             hInstance: instance.into(),
-            lpszClassName: w!("Replik"),
+            lpszClassName: PCWSTR(class.as_ptr()),
             ..Default::default()
         };
-        RegisterClassW(&class);
-        let window = CreateWindowExW(
-            WINDOW_EX_STYLE(0),
-            w!("Replik"),
-            w!("Replik"),
-            WINDOW_STYLE(0),
-            0,
-            0,
-            0,
-            0,
-            Some(HWND_MESSAGE),
-            None,
-            Some(instance.into()),
-            None,
-        )?;
+        RegisterClassW(&about);
+        let window =
+            CreateWindowExW(WS_EX_TOOLWINDOW, class, w!(""), WS_POPUP, 0, 0, 0, 0, None, None, Some(instance.into()), None)?;
         let keyboard = RAWINPUTDEVICE { usUsagePage: 1, usUsage: 6, dwFlags: RIDEV_INPUTSINK, hwndTarget: window };
         RegisterRawInputDevices(&[keyboard], size_of::<RAWINPUTDEVICE>() as u32)?;
+        TASKBAR.set(RegisterWindowMessageW(w!("TaskbarCreated")));
         Ok(window)
     }
 }
 
+/// Follows the settings file, that the other window writes.
+struct Watch {
+    path: PathBuf,
+    seen: Option<SystemTime>,
+}
+
+impl Watch {
+    fn new() -> Self {
+        let path = system::settings_path();
+        Self { seen: Self::stamp(&path), path }
+    }
+
+    fn stamp(path: &std::path::Path) -> Option<SystemTime> {
+        path.metadata().and_then(|m| m.modified()).ok()
+    }
+
+    fn changed(&mut self) -> bool {
+        let now = Self::stamp(&self.path);
+        now.is_some() && std::mem::replace(&mut self.seen, now) != now
+    }
+}
+
 pub fn run() -> Result<()> {
-    let o = match options() {
-        Ok(o) => o,
-        Err(help) => {
-            println!("{help}");
-            return Ok(());
+    let first = std::env::args().nth(1);
+    match first.as_deref() {
+        Some("--fenetre") => {
+            crate::window::run();
+            Ok(())
         }
-    };
+        None | Some("--discret") => {
+            let quiet = first.is_some();
+            // Started again while already there: the user wants to see it.
+            if !system::alone("verrou") {
+                system::start_self(Some("--fenetre"));
+                return Ok(());
+            }
+            let watch = Watch::new();
+            let settings = system::load_settings();
+            if watch.seen.is_none() {
+                let _ = settings.save(&watch.path);
+            }
+            if !quiet {
+                system::start_self(Some("--fenetre"));
+            }
+            let mut o = Options::new(settings);
+            // Test helper, as `--titre` but with everything else as usual.
+            o.title = std::env::var("REPLIK_TITRE").ok();
+            record(o, Some(watch))
+        }
+        Some(_) => match options() {
+            Ok(o) => record(o, None),
+            Err(help) => {
+                println!("{help}");
+                Ok(())
+            }
+        },
+    }
+}
+
+/// Those of a Replik that was killed, or of a computer that lost power.
+fn forget_old_buffers() {
+    let files = std::fs::read_dir(data_folder()).into_iter().flatten().flatten();
+    for file in files.filter(|f| f.file_name().to_string_lossy().starts_with("tampon")) {
+        let _ = std::fs::remove_file(file.path());
+    }
+}
+
+/// Watches for games and records them. `watch` is `None` for a test run, which
+/// has no icon and ends by itself.
+fn record(mut o: Options, mut watch: Option<Watch>) -> Result<()> {
     let _ = std::fs::create_dir_all(data_folder());
     *crate::LOG.lock().unwrap() = std::fs::File::create(data_folder().join("replik.log")).ok();
-    unsafe {
+    let window = unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
         MFStartup(MF_VERSION, MFSTARTUP_LITE)?;
-        listen_to_keyboard()?;
-    }
+        hidden_window(&system::instance(if watch.is_some() { "moteur" } else { "essai" }))?
+    };
+    KEY.set(o.settings.key);
+    let tray = if watch.is_some() { Some(Tray::new(window)?) } else { None };
     let epoch = now();
-    log!("pret : {} s en arriere, touche Inser, clips dans {}", o.seconds, o.folder.display());
+    let describe = |s: &Settings| {
+        log!("pret : {} s en arriere, touche {}, clips dans {}", s.seconds, system::key_name(s.key), s.folder.display())
+    };
+    describe(&o.settings);
+    // The previous buffer may still be read by a save: each one has its name.
+    let kind = if watch.is_some() { "tampon" } else { "essai" };
+    let mut buffers = (0..).map(|n| data_folder().join(format!("{kind}-{n}.bin")));
+    if watch.is_some() {
+        forget_old_buffers();
+    }
+    // A window that refused to be captured, left alone for a while.
+    let mut refused: Option<(u32, Instant)> = None;
 
     let mut recording: Option<Recording> = None;
+    let mut shown: Option<Option<String>> = None;
     let (mut checked, mut reported) = (Instant::now(), Instant::now());
     let (mut clipped, mut encoded) = (false, 0);
     loop {
+        let current = recording.as_ref().map(|r| r.game.name.clone());
+        if shown.as_ref() != Some(&current) {
+            unsafe {
+                let _ = SetWindowTextW(window, &HSTRING::from(system::status_title(current.as_deref())));
+            }
+            if let Some(tray) = &tray {
+                tray.show(current.as_deref());
+            }
+            shown = Some(current);
+        }
         unsafe {
             MsgWaitForMultipleObjects(None, false, 500, QS_ALLINPUT);
             let mut message = MSG::default();
@@ -325,9 +400,21 @@ pub fn run() -> Result<()> {
                 DispatchMessageW(&message);
             }
         }
+        match CLICK.take() {
+            Some(event) if event == TASKBAR.get() => shown = None,
+            Some(event) => match tray::clicked(window, event) {
+                Some(tray::Choice::Open) => system::start_self(Some("--fenetre")),
+                Some(tray::Choice::Quit) => {
+                    recording.take().into_iter().for_each(Recording::finish);
+                    return Ok(());
+                }
+                None => {}
+            },
+            None => {}
+        }
         if PRESSED.replace(false) {
             match &recording {
-                Some(r) => r.save(&o, epoch),
+                Some(r) => r.save(&o.settings, epoch),
                 None => log!("aucun jeu en cours : rien a clipper"),
             }
         }
@@ -335,21 +422,42 @@ pub fn run() -> Result<()> {
             continue;
         }
         checked = Instant::now();
+        if watch.as_mut().is_some_and(Watch::changed) {
+            let old = std::mem::replace(&mut o.settings, system::load_settings());
+            describe(&o.settings);
+            KEY.set(o.settings.key);
+            if !old.records_like(&o.settings)
+                && let Some(r) = recording.take()
+            {
+                let game = r.game.clone();
+                r.finish();
+                encoded = 0;
+                match Recording::start(game, &o.settings, epoch, &buffers.next().unwrap()) {
+                    Ok(r) => recording = Some(r),
+                    Err(e) => log!("demarrage impossible : {e}"),
+                }
+            }
+        }
         if recording.as_ref().is_some_and(|r| r.capture.is_finished()) {
-            recording.take().unwrap().finish();
+            let r = recording.take().unwrap();
+            if r.started.elapsed() < Duration::from_secs(5) {
+                refused = Some((r.game.pid, Instant::now()));
+            }
+            r.finish();
         }
         let found = match &o.title {
             Some(title) => game::titled(title),
             None => game::in_front(o.game.as_deref()),
         };
         if let Some(game) = found
-            && recording.as_ref().is_none_or(|r| r.pid != game.pid)
+            && recording.as_ref().is_none_or(|r| r.game.pid != game.pid)
+            && refused.is_none_or(|(pid, when)| pid != game.pid || when.elapsed() > Duration::from_secs(60))
         {
             if let Some(old) = recording.take() {
                 old.finish();
             }
             encoded = 0;
-            match Recording::start(game, &o, epoch) {
+            match Recording::start(game, &o.settings, epoch, &buffers.next().unwrap()) {
                 Ok(r) => recording = Some(r),
                 Err(e) => log!("demarrage impossible : {e}"),
             }
@@ -369,7 +477,7 @@ pub fn run() -> Result<()> {
         let running = r.started.elapsed().as_secs();
         if !clipped && o.clip_after.is_some_and(|n| running >= n) {
             clipped = true;
-            r.save(&o, epoch);
+            r.save(&o.settings, epoch);
         }
         if o.quit_after.is_some_and(|n| running >= n) {
             recording.take().unwrap().finish();

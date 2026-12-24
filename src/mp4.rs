@@ -260,6 +260,14 @@ impl Track {
 }
 
 /// Interleaves the tracks in half-second chunks, in playback order.
+/// Length of a clip made by Replik, from its first bytes, in milliseconds.
+pub fn duration_ms(head: &[u8]) -> Option<u64> {
+    let at = head.windows(4).position(|w| w == b"mvhd")? + 4;
+    // Version and flags, two dates, then the timescale.
+    let field = head.get(at + 24..at + 32)?;
+    (head[at] == 1).then(|| u64::from_be_bytes(field.try_into().unwrap()))
+}
+
 fn interleave(tracks: &[Track]) -> Vec<Chunk> {
     let mut cursor = vec![0usize; tracks.len()];
     let mut time: Vec<f64> = tracks.iter().map(|t| t.start_ms as f64 / 1000.0).collect();
@@ -418,5 +426,12 @@ mod tests {
         let media: u64 = two_tracks().iter().flat_map(|t| &t.samples).map(|s| s.size as u64).sum();
         let declared = u64::from_be_bytes(l.header[l.header.len() - 8..].try_into().unwrap());
         assert_eq!(declared, media + 16);
+    }
+
+    #[test]
+    fn the_length_of_a_clip_is_in_its_first_bytes() {
+        let l = layout(&two_tracks());
+        assert_eq!(duration_ms(&l.header[..128]), Some(3006));
+        assert_eq!(duration_ms(b"not a clip"), None);
     }
 }

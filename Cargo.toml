@@ -6,6 +6,7 @@ description = "Enregistreur de clips de jeu, léger et sans réseau social"
 publish = false
 
 [target.'cfg(windows)'.dependencies]
+eframe = { version = "0.38.1", default-features = false, features = ["default_fonts", "glow"] }
 windows-core = "0.101.0"
 windows-time = "0.101.0"
 
@@ -31,6 +32,7 @@ features = [
     "Win32_System_Ole",
     "Win32_System_Performance",
     "Win32_System_ProcessStatus",
+    "Win32_System_Registry",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_System_Variant",
@@ -39,6 +41,7 @@ features = [
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
     "Win32_UI_WindowsAndMessaging",
 ]
 

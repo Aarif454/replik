@@ -3,7 +3,8 @@
 Enregistreur de clips de jeu pour Windows : léger, sans réseau social, sans pub.
 Il garde les dernières minutes en mémoire tournante, et une touche en fait un clip.
 
-**État : prototype sans interface.** Seul le moteur existe.
+**État : prototype utilisable.** Une icône près de l'horloge, une fenêtre pour les clips et les réglages.
+Pas encore de découpe ni de partage.
 
 ## Objectifs
 
@@ -18,6 +19,9 @@ Il garde les dernières minutes en mémoire tournante, et une touche en fait un 
 - `audio.rs` et `timeline.rs` : son du jeu seul et micro, chacun sur sa piste, plus une piste mélangée.
 - `ring.rs` : les dernières minutes vont dans un fichier de taille fixe sur le disque.
 - `clip.rs` et `mp4.rs` : écriture du clip, sans ré-encodage.
+- `app.rs` et `tray.rs` : l'enregistreur, qui reste ouvert, et son icône.
+- `window.rs` : la fenêtre. C'est un processus à part, qui ne coûte rien une fois fermé.
+- `settings.rs` : les réglages, dans `%LOCALAPPDATA%\Replik\reglages.txt`. La fenêtre écrit ce fichier, l'enregistreur le surveille.
 
 ## Fabriquer et essayer (depuis WSL)
 
@@ -27,6 +31,10 @@ cargo xwin build --release                     # replik.exe
 outils/essai.sh                                # capture une fenêtre de test
 ```
 
-`replik.exe --aide` liste les options. Touche **Inser** pour enregistrer un clip.
+`replik.exe` démarre l'enregistreur et ouvre la fenêtre. Touche **Inser** pour enregistrer un clip.
+`replik.exe --aide` liste les options d'essai, qui ignorent les réglages.
+Pour essayer sans toucher à ses réglages : variable `REPLIK_DONNEES` (autre dossier de données),
+`REPLIK_TITRE` (suivre une fenêtre par son titre), `REPLIK_IMAGE` (dessiner la fenêtre dans un fichier `.ppm`,
+onglet réglages si le nom contient « reglages ») et `REPLIK_TAILLE` (`980x680`).
 `outils/mesure.ps1` compare les FPS d'un jeu sans enregistreur, avec Medal et avec Replik.
 Le journal est dans `%LOCALAPPDATA%\Replik\replik.log`.
