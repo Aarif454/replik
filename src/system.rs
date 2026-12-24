@@ -5,6 +5,9 @@ use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Com::*;
+use windows::Win32::System::DataExchange::*;
+use windows::Win32::System::Memory::*;
+use windows::Win32::System::Ole::CF_HDROP;
 use windows::Win32::System::Registry::*;
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::CreateMutexW;
@@ -123,6 +126,36 @@ pub fn open(path: &Path) {
 pub fn show_in_folder(path: &Path) {
     use std::os::windows::process::CommandExt;
     let _ = std::process::Command::new("explorer").raw_arg(format!("/select,\"{}\"", path.display())).spawn();
+}
+
+/// Same as "Copy" in the explorer: the file can then be pasted anywhere.
+pub fn copy_file(path: &Path) -> Result<()> {
+    let mut names: Vec<u16> = HSTRING::from(path).to_vec();
+    names.extend([0, 0]);
+    let head = DROPFILES { pFiles: size_of::<DROPFILES>() as u32, fWide: true.into(), ..Default::default() };
+    unsafe {
+        let memory = GlobalAlloc(GMEM_MOVEABLE, size_of::<DROPFILES>() + names.len() * 2)?;
+        let to = GlobalLock(memory) as *mut u8;
+        if to.is_null() {
+            return Err(E_OUTOFMEMORY.into());
+        }
+        (to as *mut DROPFILES).write_unaligned(head);
+        std::ptr::copy_nonoverlapping(names.as_ptr() as *const u8, to.add(size_of::<DROPFILES>()), names.len() * 2);
+        let _ = GlobalUnlock(memory);
+        // Another program may be using it for an instant.
+        let mut opened = OpenClipboard(None);
+        for _ in 0..20 {
+            if opened.is_ok() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            opened = OpenClipboard(None);
+        }
+        opened?;
+        let done = EmptyClipboard().and_then(|_| SetClipboardData(CF_HDROP.0 as u32, Some(HANDLE(memory.0))));
+        let _ = CloseClipboard();
+        done.map(|_| ())
+    }
 }
 
 /// Asks for a folder. Blocks: not for the thread that draws.

@@ -2,9 +2,11 @@
 //! can start on any of them.
 
 use std::path::Path;
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use windows::Graphics::SizeInt32;
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::*;
@@ -18,6 +20,7 @@ use windows::core::{Error, GUID, HSTRING, Interface, Result};
 use crate::cut::{Piece, Redone};
 use crate::encoder::{Encoder, Settings};
 use crate::mp4::{ParameterSets, annexb_to_mp4};
+use crate::video::Converter;
 
 /// Pictures handed to the encoder and not finished yet.
 const POOL: usize = 8;
@@ -82,8 +85,10 @@ unsafe fn run(path: &Path, piece: &Piece) -> Result<Redone> {
             CPUAccessFlags: 0,
             MiscFlags: 0,
         };
+        // To resize, one copy is enough: the converter has its own pool.
+        let same = piece.size == (piece.width, piece.height);
         let mut pool = Vec::new();
-        for _ in 0..POOL {
+        for _ in 0..if same { POOL } else { 1 } {
             let mut texture = None;
             device.CreateTexture2D(&about, None, Some(&mut texture))?;
             pool.push(texture.unwrap());
@@ -97,13 +102,19 @@ unsafe fn run(path: &Path, piece: &Piece) -> Result<Redone> {
             let (packets, sets) = &mut *output;
             packets.push((key, annexb_to_mp4(data, sets)));
         };
-        let settings = Settings { width: piece.width, height: piece.height, fps: piece.fps, bitrate: piece.bitrate };
+        let settings = Settings { width: piece.size.0, height: piece.size.1, fps: piece.fps, bitrate: piece.bitrate };
+        let from = SizeInt32 { Width: piece.width as i32, Height: piece.height as i32 };
+        let mut converter = if same { None } else { Some(Converter::new(&device, &context, from, &settings, true)?) };
         let encoder = Encoder::new(&device, luid, settings, Box::new(sink))?;
 
         let step = 10_000_000 / piece.fps as i64;
         let whole = D3D11_BOX { left: 0, top: 0, front: 0, right: piece.width, bottom: piece.height, back: 1 };
-        let mut count = 0;
+        let (mut count, mut sent) = (0, 0);
         while count < piece.count {
+            piece.progress.done.store((count * 1000 / piece.count) as u32, Relaxed);
+            if piece.progress.stop.load(Relaxed) {
+                return Err(failure("annule"));
+            }
             let (mut flags, mut time, mut sample) = (0, 0, None);
             reader.ReadSample(VIDEO, 0, None, Some(&mut flags), Some(&mut time), Some(&mut sample))?;
             if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
@@ -111,6 +122,10 @@ unsafe fn run(path: &Path, piece: &Piece) -> Result<Redone> {
             }
             // Decoding starts from the keyframe before.
             let Some(sample) = sample.filter(|_| time as f64 / 1e7 > piece.first - 0.002) else { continue };
+            count += 1;
+            if piece.keep.as_ref().is_some_and(|k| !k[count - 1]) {
+                continue;
+            }
             let buffer: IMFDXGIBuffer = sample.GetBufferByIndex(0)?.cast()?;
             let mut source = None::<ID3D11Texture2D>;
             buffer.GetResource(&ID3D11Texture2D::IID, &mut source as *mut _ as _)?;
@@ -123,17 +138,81 @@ unsafe fn run(path: &Path, piece: &Piece) -> Result<Redone> {
                 }
                 std::thread::sleep(Duration::from_millis(1));
             }
-            let texture = &pool[count % POOL];
+            let texture = &pool[sent % pool.len()];
             context.CopySubresourceRegion(texture, 0, 0, 0, 0, &source, buffer.GetSubresourceIndex()?, Some(&whole));
-            encoder.submit(texture, count as i64 * step, step)?;
-            count += 1;
+            let texture = match &mut converter {
+                Some(c) => c.convert(texture)?,
+                None => texture,
+            };
+            encoder.submit(texture, sent as i64 * step, step)?;
+            sent += 1;
         }
         // Waits for the last pictures.
         drop(encoder);
         let (packets, sets) = std::mem::take(&mut *done.lock().unwrap());
-        if packets.len() != piece.count || !packets[0].0 {
+        if packets.len() != sent || !packets[0].0 {
             return Err(failure("images perdues"));
         }
         Ok(Redone { packets, sets })
+    }
+}
+
+/// Compresses the sound that players hear by default. See `share::Resound`.
+pub fn resound(path: &Path, bitrate: u32) -> std::io::Result<Vec<Vec<u8>>> {
+    const SOUND: u32 = MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32;
+    const BLOCK: usize = crate::clip::AUDIO_FRAME as usize * 2;
+    let open = || unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        MFStartup(MF_VERSION, MFSTARTUP_FULL)?;
+        let reader = MFCreateSourceReaderFromURL(&HSTRING::from(path), None)?;
+        let format = MFCreateMediaType()?;
+        format.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
+        format.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_PCM)?;
+        format.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
+        reader.SetCurrentMediaType(SOUND, None, &format)?;
+        Result::Ok(reader)
+    };
+    let reader = open().map_err(std::io::Error::other)?;
+    let (mut waiting, mut ended, mut error) = (Vec::<i16>::new(), false, None);
+    let more = || unsafe {
+        // The time it gives forgets the delay before the sound: not to be trusted.
+        let (mut flags, mut sample) = (0, None);
+        reader.ReadSample(SOUND, 0, None, Some(&mut flags), None, Some(&mut sample))?;
+        let mut out = Vec::new();
+        if let Some(sample) = sample {
+            let buffer = sample.ConvertToContiguousBuffer()?;
+            let (mut data, mut length) = (std::ptr::null_mut(), 0);
+            buffer.Lock(&mut data, None, Some(&mut length))?;
+            out.extend_from_slice(std::slice::from_raw_parts(data as *const i16, length as usize / 2));
+            buffer.Unlock()?;
+        }
+        Result::Ok((out, flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0))
+    };
+    let mut read = |block: &mut Vec<i16>| {
+        while waiting.len() < BLOCK && !ended {
+            match more() {
+                Ok((samples, last)) => {
+                    waiting.extend(samples);
+                    ended = last;
+                }
+                Err(e) => {
+                    error = Some(e);
+                    return false;
+                }
+            }
+        }
+        if waiting.is_empty() {
+            return false;
+        }
+        waiting.resize(waiting.len().max(BLOCK), 0);
+        block.clear();
+        block.extend(waiting.drain(..BLOCK));
+        true
+    };
+    let mut packets = Vec::new();
+    crate::audio::compress(bitrate, &mut read, &mut |p| packets.push(p.to_vec()))?;
+    match error {
+        Some(e) => Err(std::io::Error::other(e)),
+        None => Ok(packets),
     }
 }

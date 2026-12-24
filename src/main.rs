@@ -10,6 +10,7 @@ mod mp4;
 mod programs;
 mod ring;
 mod settings;
+mod share;
 mod timeline;
 
 #[cfg(windows)]

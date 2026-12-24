@@ -37,7 +37,7 @@ pub struct Stats {
 }
 
 /// Scales the captured picture and converts it to the encoder's format.
-struct Converter {
+pub struct Converter {
     device: ID3D11VideoDevice,
     context: ID3D11VideoContext,
     enumerator: ID3D11VideoProcessorEnumerator,
@@ -47,8 +47,17 @@ struct Converter {
 }
 
 impl Converter {
-    unsafe fn new(device: &ID3D11Device, context: &ID3D11DeviceContext, from: SizeInt32, to: &Settings) -> Result<Self> {
+    /// `video`: the source is already in the format of videos, and not of screens.
+    pub unsafe fn new(
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        from: SizeInt32,
+        to: &Settings,
+        video: bool,
+    ) -> Result<Self> {
         unsafe {
+            const BT709_LIMITED: u32 = 1 << 2 | 1 << 4;
+            let source = if video { BT709_LIMITED } else { 0 };
             let video: ID3D11VideoDevice = device.cast()?;
             let context: ID3D11VideoContext = context.cast()?;
             let rate = DXGI_RATIONAL { Numerator: to.fps, Denominator: 1 };
@@ -65,9 +74,9 @@ impl Converter {
             let enumerator = video.CreateVideoProcessorEnumerator(&content)?;
             let processor = video.CreateVideoProcessor(&enumerator, 0)?;
             context.VideoProcessorSetStreamFrameFormat(&processor, 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
-            // Full-range RGB in, limited-range BT.709 out.
-            context.VideoProcessorSetStreamColorSpace(&processor, 0, &D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: 0 });
-            context.VideoProcessorSetOutputColorSpace(&processor, &D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: 1 << 2 | 1 << 4 });
+            // Screens are full-range RGB. Out comes limited-range BT.709.
+            context.VideoProcessorSetStreamColorSpace(&processor, 0, &D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: source as _ });
+            context.VideoProcessorSetOutputColorSpace(&processor, &D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: BT709_LIMITED as _ });
             context.VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
 
             // Keep the picture's shape, with black bars if the window is not 16:9.
@@ -104,7 +113,7 @@ impl Converter {
         }
     }
 
-    unsafe fn convert(&mut self, source: &ID3D11Texture2D) -> Result<&ID3D11Texture2D> {
+    pub unsafe fn convert(&mut self, source: &ID3D11Texture2D) -> Result<&ID3D11Texture2D> {
         unsafe {
             let desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
                 ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
@@ -202,7 +211,7 @@ pub fn run(
         session.StartCapture()?;
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
 
-        let mut converter = Converter::new(&device, &context, size, &settings)?;
+        let mut converter = Converter::new(&device, &context, size, &settings, false)?;
         let (mut due, mut last) = (0i64, 0i64);
         while !stop.load(Relaxed) && !closed.load(Relaxed) {
             WaitForSingleObject(arrived, 500);
@@ -221,7 +230,7 @@ pub fn run(
                     if now.Width > 0 && now.Height > 0 {
                         size = now;
                         pool.Recreate(&winrt, FORMAT, 2, size)?;
-                        converter = Converter::new(&device, &context, size, &settings)?;
+                        converter = Converter::new(&device, &context, size, &settings, false)?;
                     }
                     continue;
                 }

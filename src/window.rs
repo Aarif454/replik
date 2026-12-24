@@ -4,6 +4,8 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
@@ -12,9 +14,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, SW_RESTORE, SetForegroundWindow, ShowWindow};
 use windows::core::{PCWSTR, w};
 
+use crate::cut::Progress;
 use crate::editor::{Editor, Outcome};
 use crate::library::{self, Item};
-use crate::settings::{self, App, QUALITIES, Settings};
+use crate::settings::{self, App, DISCORD_SIZES, QUALITIES, Settings};
+use crate::{recode, share};
 use crate::system;
 
 const BACK: Color32 = Color32::from_rgb(0x13, 0x14, 0x16);
@@ -30,6 +34,7 @@ pub const ON_ACCENT: Color32 = Color32::from_rgb(0x2A, 0x0E, 0x06);
 
 pub const PLAY: &str = "\u{E768}";
 const CUT: &str = "\u{E8C6}";
+const SHARE: &str = "\u{E8C8}";
 const FOLDER: &str = "\u{E838}";
 const TRASH: &str = "\u{E74D}";
 
@@ -141,6 +146,33 @@ enum Tab {
     Settings,
 }
 
+/// A light copy being made for Discord.
+struct Sharing {
+    clip: PathBuf,
+    progress: Arc<Progress>,
+    done: Receiver<std::io::Result<PathBuf>>,
+}
+
+impl Sharing {
+    fn start(ctx: &Context, clip: PathBuf, megabytes: u32) -> Self {
+        let progress = Arc::new(Progress::default());
+        let (send, done) = channel();
+        let (from, shared, ctx) = (clip.clone(), progress.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let folder = system::data_folder().join("discord");
+            // The last copy has been pasted by now.
+            let _ = std::fs::remove_dir_all(&folder);
+            let to = folder.join(from.file_name().unwrap_or_default());
+            let limit = megabytes as u64 * 1_000_000;
+            let result = std::fs::create_dir_all(&folder)
+                .and_then(|_| share::lighten(&from, &to, limit, recode::recode, recode::resound, &shared));
+            let _ = send.send(result.map(|_| to));
+            ctx.request_repaint();
+        });
+        Self { clip, progress, done }
+    }
+}
+
 enum News {
     Clips(Vec<Item>),
     Picture(PathBuf, ColorImage),
@@ -167,6 +199,7 @@ struct Window {
     /// Waiting for a key, once every key has been released.
     asking: Option<bool>,
     editor: Option<Editor>,
+    sharing: Option<Sharing>,
     /// The clip about to be deleted, until the user confirms.
     doomed: Option<PathBuf>,
     /// Short message at the bottom, and when it appeared.
@@ -236,6 +269,7 @@ impl Window {
             checked: Instant::now(),
             asking: None,
             editor: None,
+            sharing: None,
             doomed: None,
             notice: None,
             picture,
@@ -258,6 +292,23 @@ impl Window {
                     self.pictures.insert(path, texture);
                 }
                 News::Folder(folder) => self.settings.folder = folder,
+            }
+        }
+        if let Some(sharing) = &self.sharing {
+            ctx.request_repaint_after(Duration::from_millis(60));
+            if let Ok(result) = sharing.done.try_recv() {
+                let stopped = sharing.progress.stop.load(Relaxed);
+                self.sharing = None;
+                let copied = result.map_err(|e| e.to_string()).and_then(|file| {
+                    // A test must not touch what the user copied.
+                    if self.picture.is_some() { Ok(()) } else { system::copy_file(&file).map_err(|e| e.message()) }
+                });
+                let text = match copied {
+                    _ if stopped => "Copie annulée".into(),
+                    Ok(()) => "Copié ! Colle-le dans Discord avec Ctrl+V".into(),
+                    Err(e) => format!("Pas de copie : {e}"),
+                };
+                self.notice = Some((text, Instant::now()));
             }
         }
         if self.checked.elapsed() >= Duration::from_secs(1) {
@@ -369,7 +420,9 @@ impl Window {
                 ui.horizontal_top(|ui| {
                     for clip in row {
                         let doomed = self.doomed.as_ref() == Some(&clip.path);
-                        let asked = show_clip(ui, clip, self.pictures.get(&clip.path), card, today, doomed);
+                        let sharing = self.sharing.as_ref().filter(|s| s.clip == clip.path);
+                        let sharing = sharing.map(|s| s.progress.done.load(Relaxed));
+                        let asked = show_clip(ui, clip, self.pictures.get(&clip.path), card, today, doomed, sharing);
                         if let Some(asked) = asked {
                             answer = Some((asked, clip.path.clone()));
                         }
@@ -392,6 +445,16 @@ impl Window {
                     Some(Err(e)) => self.notice = Some((e, Instant::now())),
                     None => {}
                 }
+            }
+            Some((Answer::Share, path)) => {
+                if self.sharing.is_some() {
+                    self.notice = Some(("Un autre clip est déjà en préparation".into(), Instant::now()));
+                } else {
+                    self.sharing = Some(Sharing::start(ui.ctx(), path, self.settings.discord));
+                }
+            }
+            Some((Answer::StopSharing, _)) => {
+                self.sharing.iter().for_each(|s| s.progress.stop.store(true, Relaxed));
             }
             Some((Answer::Ask, path)) => self.doomed = Some(path),
             Some((Answer::Keep, _)) => self.doomed = None,
@@ -512,6 +575,20 @@ impl Window {
                         }
                     });
                 });
+                section(ui, "Partage", |ui| {
+                    let longest = share::longest(s.discord as u64 * 1_000_000);
+                    let help = match s.discord {
+                        20 => format!("Sans Nitro, jusqu'à {} par clip", settings::duration(longest / 15 * 15)),
+                        50 => "Avec Nitro Basic".into(),
+                        _ => "Avec Nitro".into(),
+                    };
+                    row(ui, "Taille pour Discord", &help, |ui| {
+                        let now = DISCORD_SIZES.iter().position(|d| *d == s.discord);
+                        if let Some(i) = choice(ui, &["20 Mo", "50 Mo", "500 Mo"], now) {
+                            s.discord = DISCORD_SIZES[i];
+                        }
+                    });
+                });
                 section(ui, "Replik", |ui| {
                     row(ui, "Son de confirmation", "Quand le clip est prêt", |ui| {
                         toggle(ui, &mut s.chime, "Son de confirmation");
@@ -581,6 +658,8 @@ impl eframe::App for Window {
 
 enum Answer {
     Cut,
+    Share,
+    StopSharing,
     Ask,
     Keep,
     Delete,
@@ -594,6 +673,7 @@ fn show_clip(
     width: f32,
     today: [i64; 3],
     doomed: bool,
+    sharing: Option<u32>,
 ) -> Option<Answer> {
     let height = (width * 9.0 / 16.0).round();
     let (area, _) = ui.allocate_exact_size(vec2(width, height + 54.0), Sense::hover());
@@ -609,17 +689,22 @@ fn show_clip(
         let uv = Rect::from_center_size(pos2(0.5, 0.5), image.size() / shown);
         painter.add(epaint::RectShape::filled(image, 9.0, Color32::WHITE).with_texture(picture.id(), uv));
     }
-    if !doomed && (answer.hovered() || answer.has_focus()) {
+    if !doomed && sharing.is_none() && (answer.hovered() || answer.has_focus()) {
         painter.rect_filled(image, 9.0, Color32::from_black_alpha(90));
         painter.circle_filled(image.center(), 25.0, ACCENT);
         painter.text(image.center() + vec2(1.0, 0.0), Align2::CENTER_CENTER, PLAY, icons(20.0), ON_ACCENT);
     }
-    if let Some(seconds) = clip.seconds {
-        let text = format!("{}:{:02}", seconds / 60, seconds % 60);
+    let badge = |text: String, corner: Align2| {
         let galley = painter.layout_no_wrap(text, FontId::proportional(12.5), TEXT);
-        let badge = Rect::from_min_max(image.max - galley.size() - vec2(20.0, 12.0), image.max - vec2(8.0, 8.0));
-        painter.rect_filled(badge, 5.0, Color32::from_black_alpha(190));
-        painter.galley(badge.center() - galley.size() / 2.0, galley, TEXT);
+        let place = corner.align_size_within_rect(galley.size() + vec2(12.0, 4.0), image.shrink(8.0));
+        painter.rect_filled(place, 5.0, Color32::from_black_alpha(190));
+        painter.galley(place.center() - galley.size() / 2.0, galley, TEXT);
+    };
+    if let Some(seconds) = clip.seconds {
+        badge(format!("{}:{:02}", seconds / 60, seconds % 60), Align2::RIGHT_BOTTOM);
+    }
+    if clip.cut {
+        badge("Coupé".into(), Align2::LEFT_BOTTOM);
     }
     let mut wanted = None;
     if doomed {
@@ -634,11 +719,22 @@ fn show_clip(
         if ui.place(place(55.0), Button::new(delete).fill(DANGER)).clicked() {
             wanted = Some(Answer::Delete);
         }
+    } else if let Some(done) = sharing {
+        painter.rect_filled(image, 9.0, Color32::from_black_alpha(215));
+        painter.text(image.center() - vec2(0.0, 34.0), Align2::CENTER_CENTER, "Préparation pour Discord", semibold(14.5), TEXT);
+        let bar = Rect::from_center_size(image.center() - vec2(0.0, 8.0), vec2(width * 0.7, 6.0));
+        painter.rect_filled(bar, 3.0, RAISED);
+        let part = bar.width() * (done as f32 / 1000.0).clamp(0.02, 1.0);
+        painter.rect_filled(Rect::from_min_size(bar.min, vec2(part, 6.0)), 3.0, ACCENT);
+        let place = Rect::from_center_size(image.center() + vec2(0.0, 28.0), vec2(100.0, 32.0));
+        if ui.place(place, Button::new("Annuler")).clicked() {
+            wanted = Some(Answer::StopSharing);
+        }
     } else if answer.clicked() {
         system::open(&clip.path);
     }
 
-    let buttons = 106.0;
+    let buttons = 128.0;
     let line = |y: f32| Rect::from_min_size(pos2(area.left() + 2.0, image.bottom() + y), vec2(width - buttons, 20.0));
     let put = |ui: &mut Ui, area: Rect, text: RichText| {
         let mut place = ui.new_child(UiBuilder::new().max_rect(area).layout(Layout::left_to_right(Align::Center)));
@@ -646,12 +742,11 @@ fn show_clip(
     };
     put(ui, line(8.0), RichText::new(&clip.game).font(semibold(14.5)));
     let size = format!("{} Mo", (clip.bytes as f64 / 1e6).ceil());
-    let cut = if clip.cut { "Coupé · " } else { "" };
-    let about = clip.taken.map_or(size.clone(), |t| format!("{cut}{} · {size}", library::when(t, today)));
+    let about = clip.taken.map_or(size.clone(), |t| format!("{} · {size}", library::when(t, today)));
     put(ui, line(28.0), RichText::new(about).size(12.5).color(WEAK));
 
     let action = |icon: &str, from_right: f32, name: &str| {
-        let place = Rect::from_center_size(pos2(area.right() - from_right, image.bottom() + 27.0), Vec2::splat(32.0));
+        let place = Rect::from_center_size(pos2(area.right() - from_right, image.bottom() + 27.0), Vec2::splat(30.0));
         let answer = ui.interact(place, ui.scope_id().with((&clip.path, name)), Sense::click());
         answer.widget_info(|| WidgetInfo::labeled(Role::Button, true, name));
         let bright = answer.hovered() || answer.has_focus();
@@ -661,10 +756,13 @@ fn show_clip(
         ui.painter().text(place.center(), Align2::CENTER_CENTER, icon, icons(15.0), if bright { TEXT } else { WEAK });
         answer.on_hover_text(name).clicked()
     };
-    if action(CUT, 84.0, "Couper") {
+    if action(SHARE, 106.0, "Copier pour Discord") {
+        wanted = Some(Answer::Share);
+    }
+    if action(CUT, 76.0, "Couper") {
         wanted = Some(Answer::Cut);
     }
-    if action(FOLDER, 50.0, "Voir dans le dossier") {
+    if action(FOLDER, 46.0, "Voir dans le dossier") {
         system::show_in_folder(&clip.path);
     }
     if action(TRASH, 16.0, "Supprimer") {

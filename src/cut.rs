@@ -8,6 +8,8 @@ use std::fs::{self, File};
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32};
 
 use crate::mp4::{self, Codec, ParameterSets, Sample, Track};
 
@@ -18,8 +20,21 @@ pub struct Piece {
     pub count: usize,
     pub width: u32,
     pub height: u32,
+    /// Size of the pictures to make.
+    pub size: (u32, u32),
     pub fps: u32,
     pub bitrate: u32,
+    /// Leaves some pictures out.
+    pub keep: Option<Vec<bool>>,
+    pub progress: Arc<Progress>,
+}
+
+/// Shared with the window during a long job.
+#[derive(Default)]
+pub struct Progress {
+    /// Out of 1000.
+    pub done: AtomicU32,
+    pub stop: AtomicBool,
 }
 
 /// Those pictures, each with whether it is a keyframe.
@@ -31,7 +46,7 @@ pub struct Redone {
 pub type Recode = fn(&Path, &Piece) -> io::Result<Redone>;
 
 #[derive(Clone, Debug, PartialEq)]
-enum Data {
+pub enum Data {
     /// Position in the original file.
     At(u64),
     New(Vec<u8>),
@@ -39,14 +54,14 @@ enum Data {
 
 /// A track, and where to find each of its samples.
 #[derive(Clone)]
-struct Stored {
-    track: Track,
-    data: Vec<Data>,
+pub struct Stored {
+    pub track: Track,
+    pub data: Vec<Data>,
 }
 
 impl Stored {
     /// When each sample is shown, in seconds, plus the end of the last one.
-    fn times(&self) -> Vec<f64> {
+    pub fn times(&self) -> Vec<f64> {
         let (origin, scale) = (self.track.start_ms as f64 / 1000.0, self.track.timescale as f64);
         let mut at = 0u64;
         let mut out = Vec::with_capacity(self.track.samples.len() + 1);
@@ -189,7 +204,7 @@ fn track(b: &[u8]) -> Option<Stored> {
     Some(Stored { track, data })
 }
 
-fn read(file: &mut File) -> io::Result<Vec<Stored>> {
+pub fn read(file: &mut File) -> io::Result<Vec<Stored>> {
     let unknown = || io::Error::other("ce fichier ne vient pas de Replik");
     let mut head = [0u8; 8];
     file.seek(SeekFrom::Start(0))?;
@@ -256,22 +271,29 @@ fn choose(from: &Path, tracks: &[Stored], start: f64, end: f64, recode: Recode) 
     Some((out, exact))
 }
 
+/// Pictures per second, one of the two that Replik offers: the encoder writes
+/// it in the file, and all its parts must agree.
+pub fn rate(video: &Track) -> u32 {
+    let mut steps: Vec<u32> = video.samples.iter().map(|s| s.duration).collect();
+    steps.sort();
+    if video.timescale / steps[steps.len() / 2].max(1) < 45 { 30 } else { 60 }
+}
+
 /// The pictures of `range`, the first ones being encoded again.
 fn restart(from: &Path, video: &Stored, times: &[f64], range: Range<usize>, recode: Recode) -> io::Result<Stored> {
     let samples = &video.track.samples;
     let Codec::H264 { width, height, sps, pps } = &video.track.codec else { return Err(io::ErrorKind::Other.into()) };
     let length = times[samples.len()] - times[0];
     let average = samples.iter().map(|s| s.size as f64).sum::<f64>() * 8.0 / length;
-    let mut steps: Vec<u32> = samples.iter().map(|s| s.duration).collect();
-    steps.sort();
     let piece = |range: &Range<usize>| Piece {
         first: times[range.start],
         count: range.len(),
         width: *width as u32,
         height: *height as u32,
-        // One of the two that Replik offers: the encoder writes it in the file, and
-        // both parts must agree.
-        fps: if video.track.timescale / steps[steps.len() / 2].max(1) < 45 { 30 } else { 60 },
+        fps: rate(&video.track),
+        size: (*width as u32, *height as u32),
+        keep: None,
+        progress: Arc::default(),
         // Generous: the pictures already lost a little the first time.
         bitrate: (average * 1.5).clamp(4e6, 60e6) as u32,
     };
@@ -309,18 +331,24 @@ pub fn cut(from: &Path, to: &Path, start: f64, end: f64, recode: Recode) -> io::
     let mut source = File::open(from)?;
     let kept = choose(from, &read(&mut source)?, start, end, recode);
     let (kept, exact) = kept.ok_or_else(|| io::Error::other("passage trop court"))?;
+    write(source, to, &kept)?;
+    Ok(exact)
+}
+
+/// Writes a clip, taking the samples that did not change in `source`.
+pub fn write(mut source: File, to: &Path, kept: &[Stored]) -> io::Result<()> {
     let tracks: Vec<Track> = kept.iter().map(|k| k.track.clone()).collect();
     let layout = mp4::layout(&tracks, (tracks.len() > 2).then_some(1));
 
     let partial = to.with_extension("part");
-    let written = copy(&mut source, &partial, &layout, &kept);
+    let written = copy(&mut source, &partial, &layout, kept);
     // Windows refuses to replace a file that is still open.
     drop(source);
     if let Err(e) = written.and_then(|_| fs::rename(&partial, to)) {
         let _ = fs::remove_file(&partial);
         return Err(e);
     }
-    Ok(exact)
+    Ok(())
 }
 
 fn copy(source: &mut File, to: &Path, layout: &mp4::Layout, kept: &[Stored]) -> io::Result<()> {

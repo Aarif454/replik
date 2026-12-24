@@ -48,6 +48,8 @@ impl Options {
 const HELP: &str = "replik               enregistreur, avec son icone pres de l'horloge
 replik --fenetre     reglages et clips
 replik --couper DE VERS DEBUT FIN     coupe un clip, en secondes
+replik --alleger DE VERS MO           copie legere d'un clip
+replik --copier FICHIER               met un fichier dans le presse-papiers
 replik [options]     essai sans icone, qui ignore les reglages enregistres
   --duree 120        secondes gardees en arriere (15 a 300)
   --debit 10         megabits par seconde
@@ -348,6 +350,26 @@ pub fn run() -> Result<()> {
                 let asked = Instant::now();
                 let result = crate::cut::cut(from.as_ref(), to.as_ref(), start, end, crate::recode::recode);
                 log!("coupe exacte : {result:?} en {} ms", asked.elapsed().as_millis());
+            } else {
+                println!("{HELP}");
+            }
+            Ok(())
+        }
+        Some("--copier") => {
+            let file = std::env::args().nth(2).unwrap_or_default();
+            log!("copie : {:?}", system::copy_file(file.as_ref()));
+            Ok(())
+        }
+        Some("--alleger") => {
+            let args: Vec<_> = std::env::args().skip(2).collect();
+            if let [from, to, megabytes] = &args[..]
+                && let Ok(limit) = megabytes.parse::<u64>()
+            {
+                let asked = Instant::now();
+                let (recode, resound) = (crate::recode::recode, crate::recode::resound);
+                let result =
+                    crate::share::lighten(from.as_ref(), to.as_ref(), limit * 1_000_000, recode, resound, &Arc::default());
+                log!("allege : {result:?} en {} ms", asked.elapsed().as_millis());
             } else {
                 println!("{HELP}");
             }

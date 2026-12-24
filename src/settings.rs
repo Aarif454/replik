@@ -5,6 +5,9 @@ use std::path::{Path, PathBuf};
 
 pub const SECONDS: std::ops::RangeInclusive<u32> = 15..=300;
 
+/// Without Nitro, with Nitro Basic, with Nitro (1000 for some accounts).
+pub const DISCORD_SIZES: [u32; 3] = [20, 50, 500];
+
 /// Name, image height, megabits per second.
 pub const QUALITIES: [(&str, u32, u32); 3] = [("Légère", 720, 6), ("Normale", 1080, 10), ("Haute", 1440, 20)];
 
@@ -34,6 +37,8 @@ pub struct Settings {
     pub height: u32,
     pub megabits: u32,
     pub fps: u32,
+    /// Largest file that Discord accepts from this user, in megabytes.
+    pub discord: u32,
     /// Plays a sound once the clip is saved.
     pub chime: bool,
 }
@@ -51,6 +56,7 @@ impl Settings {
             height: 1080,
             megabits: 10,
             fps: 60,
+            discord: DISCORD_SIZES[0],
             chime: true,
         }
     }
@@ -84,6 +90,7 @@ impl Settings {
                 "hauteur" => number(&mut s.height, 240, 2160),
                 "debit" => number(&mut s.megabits, 1, 100),
                 "images_par_seconde" => number(&mut s.fps, 10, 240),
+                "taille_discord" => number(&mut s.discord, 5, 1000),
                 "son_de_confirmation" => s.chime = value == "oui",
                 _ => {}
             }
@@ -100,7 +107,7 @@ impl Settings {
             .collect();
         format!(
             "duree = {}\ntouche = {}\ndossier = {}\nvolume_jeu = {}\nmicro = {}\nvolume_micro = {}\n\
-             hauteur = {}\ndebit = {}\nimages_par_seconde = {}\nson_de_confirmation = {}\n{apps}",
+             hauteur = {}\ndebit = {}\nimages_par_seconde = {}\ntaille_discord = {}\nson_de_confirmation = {}\n{apps}",
             self.seconds,
             self.key,
             self.folder.display(),
@@ -110,6 +117,7 @@ impl Settings {
             self.height,
             self.megabits,
             self.fps,
+            self.discord,
             yes(self.chime),
         )
     }
@@ -130,7 +138,7 @@ impl Settings {
 
     /// Whether going from `self` to `other` needs a new recording.
     pub fn records_like(&self, other: &Self) -> bool {
-        let kept = |s: &Self| Self { key: 0, folder: PathBuf::new(), chime: false, ..s.clone() };
+        let kept = |s: &Self| Self { key: 0, folder: PathBuf::new(), discord: 0, chime: false, ..s.clone() };
         kept(self) == kept(other)
     }
 
@@ -189,7 +197,7 @@ mod tests {
     #[test]
     fn only_some_changes_restart_the_recording() {
         let a = Settings::new("x".into());
-        assert!(a.records_like(&Settings { key: 1, chime: false, folder: "z".into(), ..a.clone() }));
+        assert!(a.records_like(&Settings { key: 1, discord: 50, chime: false, folder: "z".into(), ..a.clone() }));
         assert!(!a.records_like(&Settings { seconds: 30, ..a.clone() }));
         assert!(!a.records_like(&Settings { mic: false, ..a.clone() }));
     }
