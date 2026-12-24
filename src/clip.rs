@@ -10,6 +10,8 @@ use crate::ring::{Packet, Ring, Snapshot};
 use crate::timeline::mix;
 
 pub const VIDEO: u8 = 0;
+/// Name of the track that holds every sound.
+const MIX: &str = "Tout";
 const SECOND: i64 = 10_000_000;
 const VIDEO_TIMESCALE: u32 = 90_000;
 pub const AUDIO_RATE: u32 = 48_000;
@@ -170,10 +172,10 @@ fn write(
         samples: video_samples(&video, format.fps),
     }];
     let sources = aligned(&snapshot.packets, format.audio.len(), start, end);
-    // The first track is the one that players read: it holds everything.
+    // Most players read the first track, so it holds everything.
     let mut wanted: Vec<(&str, &[Vec<Packet>])> = Vec::new();
     if sources.len() > 1 {
-        wanted.push(("Tout", &sources));
+        wanted.push((MIX, &sources));
     }
     wanted.extend(format.audio.iter().zip(&sources).map(|(name, s)| (&name[..], std::slice::from_ref(s))));
     let compressed: Vec<_> = std::thread::scope(|scope| {
@@ -211,7 +213,8 @@ fn write(
         sounds.push(packets);
     }
 
-    let layout = mp4::layout(&tracks);
+    let mixed = tracks.iter().position(|t| t.name == MIX);
+    let layout = mp4::layout(&tracks, mixed);
     if let Some(folder) = path.parent() {
         fs::create_dir_all(folder)?;
     }

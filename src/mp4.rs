@@ -286,7 +286,10 @@ fn interleave(tracks: &[Track]) -> Vec<Chunk> {
     }
 }
 
-pub fn layout(tracks: &[Track]) -> Layout {
+/// Browsers, Discord and VLC play the first sound of a file, but the players of
+/// Windows play the last one, whatever its flags. So `again` is listed a second
+/// time at the end. It points to the same data and only costs a few kilobytes.
+pub fn layout(tracks: &[Track], again: Option<usize>) -> Layout {
     let chunks = interleave(tracks);
     let sizes: Vec<u64> = chunks
         .iter()
@@ -316,10 +319,14 @@ pub fn layout(tracks: &[Track]) -> Layout {
         mvhd.extend([0u8; 10]);
         MATRIX.iter().for_each(|m| u32b(&mut mvhd, *m));
         mvhd.extend([0u8; 24]);
-        u32b(&mut mvhd, tracks.len() as u32 + 1);
+        u32b(&mut mvhd, (tracks.len() + again.iter().len()) as u32 + 1);
         let mut moov = full(b"mvhd", 1, 0, &mvhd);
         for (i, t) in tracks.iter().enumerate() {
             moov.extend(t.trak(i as u32 + 1, &per_track[i]));
+        }
+        if let Some(i) = again {
+            let copy = Track { enabled: false, ..tracks[i].clone() };
+            moov.extend(copy.trak(tracks.len() as u32 + 1, &per_track[i]));
         }
         out.extend(boxed(b"moov", &moov));
         u32b(&mut out, 1);
@@ -406,7 +413,7 @@ mod tests {
     #[test]
     fn every_sample_is_stored_once_and_in_order() {
         let tracks = two_tracks();
-        let l = layout(&tracks);
+        let l = layout(&tracks, None);
         for (i, t) in tracks.iter().enumerate() {
             let mut next = 0;
             for c in l.chunks.iter().filter(|c| c.track == i) {
@@ -419,7 +426,7 @@ mod tests {
 
     #[test]
     fn first_chunk_offset_points_right_after_the_header() {
-        let l = layout(&two_tracks());
+        let l = layout(&two_tracks(), None);
         let at = l.header.windows(4).position(|w| w == b"co64").unwrap();
         let offset = u64::from_be_bytes(l.header[at + 12..at + 20].try_into().unwrap());
         assert_eq!(offset, l.header.len() as u64);
@@ -430,8 +437,26 @@ mod tests {
 
     #[test]
     fn the_length_of_a_clip_is_in_its_first_bytes() {
-        let l = layout(&two_tracks());
+        let l = layout(&two_tracks(), None);
         assert_eq!(duration_ms(&l.header[..128]), Some(3006));
         assert_eq!(duration_ms(b"not a clip"), None);
+    }
+
+    #[test]
+    fn a_track_listed_again_points_to_the_same_data() {
+        let (once, twice) = (layout(&two_tracks(), None), layout(&two_tracks(), Some(1)));
+        assert_eq!(once.chunks, twice.chunks);
+        let find = |kind: &[u8]| {
+            let at = |w: &(usize, &[u8])| w.1 == kind;
+            twice.header.windows(4).enumerate().filter(at).map(|(i, _)| i).collect::<Vec<_>>()
+        };
+        let table = |at: usize| {
+            let size = u32::from_be_bytes(twice.header[at - 4..at].try_into().unwrap()) as usize;
+            &twice.header[at..at + size - 4]
+        };
+        let offsets = find(b"co64");
+        assert_eq!((find(b"trak").len(), offsets.len()), (3, 3));
+        assert_eq!(table(offsets[1]), table(offsets[2]));
+        assert_ne!(table(offsets[0]), table(offsets[1]));
     }
 }
