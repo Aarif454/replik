@@ -4,11 +4,13 @@
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc::{Sender, channel};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::*;
 use windows::Win32::Media::Audio::*;
+use windows::Win32::Media::KernelStreaming::WAVE_FORMAT_EXTENSIBLE;
 use windows::Win32::Media::MediaFoundation::*;
+use windows::Win32::Media::Multimedia::KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
 use windows::Win32::System::Com::StructuredStorage::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::Threading::*;
@@ -16,12 +18,14 @@ use windows::Win32::System::Variant::VT_BLOB;
 use windows::core::{IUnknown, Interface, Ref, Result, implement};
 
 use crate::clip::{AUDIO_FRAME, AUDIO_RATE};
-use crate::timeline::Timeline;
+use crate::timeline::{Timeline, downmix, makeup};
 
 /// Time left to the sources to deliver before a block is considered complete.
 const DELAY: i64 = AUDIO_RATE as i64 / 5;
 /// How long after a moment its sound is guaranteed to be in the buffer.
 pub const SETTLE_MS: u64 = 350;
+/// How often the volume mixer is read.
+const MIXER_CHECK: Duration = Duration::from_secs(1);
 /// An AAC decoder outputs this much silence before the first real sample.
 const PRIMING: i64 = AUDIO_FRAME as i64;
 const FRAMES: usize = AUDIO_FRAME as usize;
@@ -50,6 +54,32 @@ fn pcm() -> WAVEFORMATEX {
         nBlockAlign: 4,
         wBitsPerSample: 16,
         cbSize: 0,
+    }
+}
+
+/// Float samples in the layout of the default output, which Windows hands over untouched.
+unsafe fn output_format(devices: &IMMDeviceEnumerator) -> Result<WAVEFORMATEXTENSIBLE> {
+    unsafe {
+        let client: IAudioClient = devices.GetDefaultAudioEndpoint(eRender, eConsole)?.Activate(CLSCTX_ALL, None)?;
+        let mix = client.GetMixFormat()?;
+        let channels = (*mix).nChannels;
+        let extended = (*mix).wFormatTag as u32 == WAVE_FORMAT_EXTENSIBLE;
+        let mask = if extended { (*(mix as *const WAVEFORMATEXTENSIBLE)).dwChannelMask } else { 0 };
+        CoTaskMemFree(Some(mix as _));
+        Ok(WAVEFORMATEXTENSIBLE {
+            Format: WAVEFORMATEX {
+                wFormatTag: WAVE_FORMAT_EXTENSIBLE as u16,
+                nChannels: channels,
+                nSamplesPerSec: AUDIO_RATE,
+                nAvgBytesPerSec: AUDIO_RATE * 4 * channels as u32,
+                nBlockAlign: 4 * channels,
+                wBitsPerSample: 32,
+                cbSize: 22,
+            },
+            Samples: WAVEFORMATEXTENSIBLE_0 { wValidBitsPerSample: 32 },
+            dwChannelMask: mask,
+            SubFormat: KSDATAFORMAT_SUBTYPE_IEEE_FLOAT,
+        })
     }
 }
 
@@ -106,28 +136,61 @@ unsafe fn mic_client() -> Result<IAudioClient> {
     }
 }
 
+/// The game's slider in the Windows volume mixer. The sound reaches us after it,
+/// so without a correction a game turned down would give a quiet clip.
+unsafe fn mixer_slider(devices: &IMMDeviceEnumerator, pid: u32) -> Result<Option<f32>> {
+    unsafe {
+        let mut slider: Option<f32> = None;
+        let outputs = devices.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?;
+        for i in 0..outputs.GetCount()? {
+            let Ok(manager) = outputs.Item(i)?.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else { continue };
+            let sessions = manager.GetSessionEnumerator()?;
+            for j in 0..sessions.GetCount()? {
+                let session: IAudioSessionControl2 = sessions.GetSession(j)?.cast()?;
+                if session.GetProcessId().is_ok_and(|p| p == pid) && session.GetState()? != AudioSessionStateExpired {
+                    let volume = session.cast::<ISimpleAudioVolume>()?.GetMasterVolume()?;
+                    slider = Some(slider.map_or(volume, |v| v.max(volume)));
+                }
+            }
+        }
+        Ok(slider)
+    }
+}
+
 struct Source {
     client: IAudioClient,
     capture: IAudioCaptureClient,
     timeline: Timeline,
     volume: f32,
+    /// Float samples to bring down to stereo; 16-bit stereo when `None`.
+    mix: Option<Vec<[f32; 2]>>,
+    samples: Vec<i16>,
 }
 
 impl Source {
-    unsafe fn start(client: IAudioClient, flags: u32, event: HANDLE, volume: f32) -> Result<Self> {
+    unsafe fn start(
+        client: IAudioClient,
+        format: Option<WAVEFORMATEXTENSIBLE>,
+        flags: u32,
+        event: HANDLE,
+        volume: f32,
+    ) -> Result<Self> {
         unsafe {
+            let stereo = pcm();
+            let wanted = format.as_ref().map_or(&stereo as *const _, |f| f as *const _ as *const WAVEFORMATEX);
             client.Initialize(
                 AUDCLNT_SHAREMODE_SHARED,
                 flags | AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
                 2_000_000,
                 0,
-                &pcm(),
+                wanted,
                 None,
             )?;
             client.SetEventHandle(event)?;
             let capture = client.GetService()?;
             client.Start()?;
-            Ok(Self { client, capture, timeline: Timeline::default(), volume })
+            let mix = format.map(|f| downmix(f.Format.nChannels, f.dwChannelMask));
+            Ok(Self { client, capture, timeline: Timeline::default(), volume, mix, samples: Vec::new() })
         }
     }
 
@@ -139,21 +202,36 @@ impl Source {
                 let known = flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR.0 as u32 == 0 && time > 0;
                 let position = known.then(|| position(time as i64 - epoch));
                 if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 {
-                    self.timeline.place(position, &vec![0; count as usize * 2]);
+                    self.samples.clear();
+                    self.samples.resize(count as usize * 2, 0);
                 } else {
-                    let samples = std::slice::from_raw_parts(data as *const i16, count as usize * 2);
-                    self.timeline.place(position, samples);
+                    self.convert(data, count as usize);
                 }
+                self.timeline.place(position, &self.samples);
                 self.capture.ReleaseBuffer(count)?;
             }
             Ok(())
         }
     }
 
-    fn take(&mut self, position: i64, out: &mut [i16]) {
-        self.timeline.take(position, out);
-        if self.volume != 1.0 {
-            out.iter_mut().for_each(|s| *s = (*s as f32 * self.volume) as i16);
+    /// Fills `samples` with 16-bit stereo at the wanted volume.
+    unsafe fn convert(&mut self, data: *const u8, count: usize) {
+        self.samples.clear();
+        unsafe {
+            match &self.mix {
+                Some(mix) => {
+                    let gain = self.volume * 32768.0;
+                    let input = std::slice::from_raw_parts(data as *const f32, count * mix.len());
+                    self.samples.extend(input.chunks_exact(mix.len()).flat_map(|frame| {
+                        let side = |s: usize| frame.iter().zip(mix).map(|(v, m)| v * m[s]).sum::<f32>();
+                        [(side(0) * gain) as i16, (side(1) * gain) as i16]
+                    }));
+                }
+                None => {
+                    let input = std::slice::from_raw_parts(data as *const i16, count * 2);
+                    self.samples.extend(input.iter().map(|s| (*s as f32 * self.volume) as i16));
+                }
+            }
         }
     }
 }
@@ -247,23 +325,37 @@ pub fn run(pid: u32, config: &Config, epoch: i64, stop: &AtomicBool, mut sink: i
     unsafe {
         let event = CreateEventW(None, false, false, None)?;
         // One missing source must not silence the other.
-        let open = |what: &str, client: Result<IAudioClient>, flags, volume| {
+        let open = |what: &str, client: Result<IAudioClient>, format, flags, volume| {
             client
-                .and_then(|c| Source::start(c, flags, event, volume))
+                .and_then(|c| Source::start(c, format, flags, event, volume))
                 .inspect_err(|e| crate::log!("{what} indisponible : {e}"))
                 .ok()
         };
-        let mut game = open("son du jeu", process_client(pid), AUDCLNT_STREAMFLAGS_LOOPBACK, config.game_volume);
-        let mut mic = config.mic_volume.and_then(|v| open("micro", mic_client(), AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, v));
+        let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+        let format = output_format(&devices).ok();
+        let mut game = open("son du jeu", process_client(pid), format, AUDCLNT_STREAMFLAGS_LOOPBACK, config.game_volume);
+        let mut mic = config.mic_volume.and_then(|v| open("micro", mic_client(), None, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, v));
 
         let mut encoders = Vec::new();
         for _ in config.tracks() {
             encoders.push(Aac::new(config.bitrate)?);
         }
+        let (mut checked, mut slider) = (None::<Instant>, None);
         let mut next = position(crate::app::now() - epoch);
         let (mut a, mut b, mut both) = ([0i16; FRAMES * 2], [0i16; FRAMES * 2], [0i16; FRAMES * 2]);
         while !stop.load(Relaxed) {
             WaitForSingleObject(event, 50);
+            if checked.is_none_or(|t| t.elapsed() >= MIXER_CHECK) {
+                checked = Some(Instant::now());
+                let now = mixer_slider(&devices, pid).unwrap_or(None).or(slider);
+                if now != slider {
+                    crate::log!("jeu a {:.0} % dans le melangeur de Windows, compense dans le clip", now.unwrap_or(1.0) * 100.0);
+                    slider = now;
+                }
+                if let Some(s) = &mut game {
+                    s.volume = config.game_volume * makeup(slider);
+                }
+            }
             for (what, source) in [("son du jeu", &mut game), ("micro", &mut mic)] {
                 if let Some(s) = source
                     && let Err(e) = s.read(epoch)
@@ -276,10 +368,10 @@ pub fn run(pid: u32, config: &Config, epoch: i64, stop: &AtomicBool, mut sink: i
                 a.fill(0);
                 b.fill(0);
                 if let Some(s) = &mut game {
-                    s.take(next, &mut a);
+                    s.timeline.take(next, &mut a);
                 }
                 if let Some(s) = &mut mic {
-                    s.take(next, &mut b);
+                    s.timeline.take(next, &mut b);
                 }
                 for (m, (x, y)) in both.iter_mut().zip(a.iter().zip(&b)) {
                     *m = x.saturating_add(*y);

@@ -58,6 +58,34 @@ impl Timeline {
     }
 }
 
+/// Undoes the slider of the Windows volume mixer. Under 2 % there is nothing
+/// left worth amplifying.
+pub fn makeup(slider: Option<f32>) -> f32 {
+    slider.filter(|v| *v >= 0.02).map_or(1.0, |v| 1.0 / v)
+}
+
+/// How much of each speaker goes to the left and right of the clip. Windows can
+/// do it too, but it divides a stereo game by five on a 7.1 headset.
+pub fn downmix(channels: u16, mask: u32) -> Vec<[f32; 2]> {
+    const SIDE: f32 = std::f32::consts::FRAC_1_SQRT_2;
+    let mut speakers = (0..32).map(|bit| 1u32 << bit).filter(|bit| mask & bit != 0);
+    (0..channels)
+        .map(|i| match (channels, speakers.next()) {
+            (1, _) => [1.0, 1.0],
+            // Without a layout, the first two channels are left and right.
+            (_, None) => [(i == 0) as u8 as f32, (i == 1) as u8 as f32],
+            (_, Some(speaker)) => match speaker {
+                0x1 => [1.0, 0.0],
+                0x2 => [0.0, 1.0],
+                0x4 | 0x100 => [SIDE, SIDE],
+                0x10 | 0x40 | 0x200 => [SIDE, 0.0],
+                0x20 | 0x80 | 0x400 => [0.0, SIDE],
+                _ => [0.0, 0.0],
+            },
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -98,5 +126,20 @@ mod tests {
         assert_eq!(read(&mut t, 100_000, 4), [7, 8, 9, 0]);
         t.place(None, &stereo(20, 2));
         assert_eq!(read(&mut t, 100_004, 3), [20, 21, 0]);
+    }
+
+    #[test]
+    fn a_game_turned_down_is_brought_back_to_its_own_level() {
+        assert_eq!((makeup(Some(0.25)), makeup(Some(1.0))), (4.0, 1.0));
+        assert_eq!((makeup(Some(0.0)), makeup(None)), (1.0, 1.0));
+    }
+
+    #[test]
+    fn a_stereo_game_keeps_its_level_on_any_speakers() {
+        for (channels, mask) in [(2, 0x3), (6, 0x60f), (6, 0x3f), (8, 0x63f), (2, 0)] {
+            let mix = downmix(channels, mask);
+            assert_eq!((mix.len(), mix[0], mix[1]), (channels as usize, [1.0, 0.0], [0.0, 1.0]));
+        }
+        assert_eq!(downmix(1, 0x4), [[1.0, 1.0]]);
     }
 }

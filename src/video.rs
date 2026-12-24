@@ -25,6 +25,8 @@ use crate::encoder::{Encoder, Settings, Sink};
 
 /// Textures handed to the encoder in turn.
 const POOL: usize = 8;
+/// A pause this long on screen is a freeze worth noting, in 100 ns units.
+const FREEZE: i64 = 1_000_000;
 
 #[derive(Default)]
 pub struct Stats {
@@ -208,6 +210,9 @@ pub fn run(
                 let time = frame.SystemRelativeTime()?.duration;
                 if last > 0 {
                     stats.worst_gap.fetch_max((time - last) as u64, Relaxed);
+                    if time - last > FREEZE {
+                        crate::log!("rien d'affiche pendant {} ms, a {} s", (time - last) / 10_000, (last - epoch) / 10_000_000);
+                    }
                 }
                 last = time;
                 let now = frame.ContentSize()?;

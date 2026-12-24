@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Résume les relevés de mesure.ps1. Usage : mesure.py DOSSIER phase..."""
+"""Résume les relevés de mesure.ps1. Usage : mesure.py DOSSIER phase...
+
+PresentMon perd parfois des images et affiche alors un gel qui n'a pas eu lieu :
+avant de croire un gel, vérifier qu'il existe aussi dans le clip ou replik.log.
+"""
 import collections, csv, sys
 
 print(f"{'phase':<10}{'FPS':>7}{'1% low':>8}{'0,1% low':>10}{'pire':>9}{'>50 ms':>8}{'>250 ms':>9}  affichage")
