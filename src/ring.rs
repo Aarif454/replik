@@ -3,7 +3,7 @@
 
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 /// Packets are grouped before touching the disk.
@@ -38,6 +38,21 @@ fn write_wrapped(file: &mut File, capacity: u64, offset: u64, data: &[u8]) -> io
     if first < data.len() {
         file.seek(SeekFrom::Start(0))?;
         file.write_all(&data[first..])?;
+    }
+    Ok(())
+}
+
+fn read_at(file: &File, mut at: u64, mut out: &mut [u8]) -> io::Result<()> {
+    while !out.is_empty() {
+        #[cfg(windows)]
+        let count = std::os::windows::fs::FileExt::seek_read(file, out, at)?;
+        #[cfg(not(windows))]
+        let count = std::os::unix::fs::FileExt::read_at(file, out, at)?;
+        if count == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        at += count as u64;
+        out = &mut out[count..];
     }
     Ok(())
 }
@@ -104,18 +119,14 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
-    pub fn read(&mut self, p: &Packet, out: &mut Vec<u8>) -> io::Result<()> {
+    /// Several threads may read at once.
+    pub fn read(&self, p: &Packet, out: &mut Vec<u8>) -> io::Result<()> {
         let start = out.len();
         out.resize(start + p.size as usize, 0);
         let at = p.offset % self.capacity;
         let first = (p.size as usize).min((self.capacity - at) as usize);
-        self.file.seek(SeekFrom::Start(at))?;
-        self.file.read_exact(&mut out[start..start + first])?;
-        if first < p.size as usize {
-            self.file.seek(SeekFrom::Start(0))?;
-            self.file.read_exact(&mut out[start + first..])?;
-        }
-        Ok(())
+        read_at(&self.file, at, &mut out[start..start + first])?;
+        read_at(&self.file, 0, &mut out[start + first..])
     }
 }
 
@@ -134,7 +145,7 @@ mod tests {
         for i in 0..2000u32 {
             ring.push(0, i % 10 == 0, i as i64, &vec![(i % 251) as u8; 5000 + i as usize]).unwrap();
         }
-        let mut snap = ring.snapshot().unwrap();
+        let snap = ring.snapshot().unwrap();
         assert!(snap.packets.len() > 300);
         assert_eq!(snap.packets.last().unwrap().time, 1999);
         for p in snap.packets.clone() {

@@ -7,6 +7,7 @@ use std::sync::mpsc::Receiver;
 
 use crate::mp4::{self, Codec, ParameterSets, Sample, Track};
 use crate::ring::{Packet, Ring, Snapshot};
+use crate::timeline::mix;
 
 pub const VIDEO: u8 = 0;
 const SECOND: i64 = 10_000_000;
@@ -25,14 +26,21 @@ pub enum Message {
     Save { seconds: u32, until: i64, path: std::path::PathBuf, done: Box<dyn FnOnce(io::Result<Saved>) + Send> },
 }
 
+/// Compresses sound: asks for each block of samples until there are none left,
+/// and gives the AAC packets back in order.
+pub type Encode = fn(u32, &mut dyn FnMut(&mut Vec<i16>) -> bool, &mut dyn FnMut(&[u8])) -> io::Result<()>;
+
 #[derive(Clone)]
 pub struct Format {
     pub width: u32,
     pub height: u32,
     pub fps: u32,
-    /// Name of each audio stream, in order: stream 1, 2, 3...
+    /// Name of each sound source, in order: stream 1, 2, 3... Their packets hold
+    /// raw 16-bit stereo, or nothing at all for silence: compressing them all the
+    /// time would cost memory for each source.
     pub audio: Vec<String>,
     pub audio_bitrate: u32,
+    pub encode: Encode,
 }
 
 /// Owns the replay buffer: the capture threads never touch the disk.
@@ -84,8 +92,54 @@ fn video_samples(video: &[Packet], fps: u32) -> Vec<Sample> {
         .collect()
 }
 
+/// The sources, cut to the same blocks between two moments.
+fn aligned(packets: &[Packet], count: usize, start: i64, end: i64) -> Vec<Vec<Packet>> {
+    let of = |id: usize| packets.iter().filter(move |p| p.stream as usize == id && p.time >= start && p.time <= end);
+    // One source may have lost its oldest block just before the others.
+    let from = (1..=count).filter_map(|id| of(id).next()).map(|p| p.time).max().unwrap_or(0);
+    let mut out: Vec<Vec<_>> = (1..=count).map(|id| of(id).filter(|p| p.time >= from).copied().collect()).collect();
+    let shortest = out.iter().map(Vec::len).min().unwrap_or(0);
+    out.iter_mut().for_each(|source| source.truncate(shortest));
+    out
+}
+
+/// Compresses the sum of some sources into AAC packets.
+fn compress(snapshot: &Snapshot, sources: &[Vec<Packet>], format: &Format) -> io::Result<Vec<Vec<u8>>> {
+    const SAMPLES: usize = AUDIO_FRAME as usize * 2;
+    let mut blocks = vec![vec![0i16; SAMPLES]; sources.len()];
+    let (mut next, mut bytes, mut failed) = (0, Vec::new(), None);
+    let mut read = |out: &mut Vec<i16>| {
+        if next == sources[0].len() {
+            return false;
+        }
+        for (source, block) in sources.iter().zip(&mut blocks) {
+            bytes.clear();
+            if let Err(e) = snapshot.read(&source[next], &mut bytes) {
+                failed = Some(e);
+                return false;
+            }
+            block.clear();
+            block.extend(bytes.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])));
+            block.resize(SAMPLES, 0);
+        }
+        out.resize(SAMPLES, 0);
+        match &blocks[..] {
+            [only] => out.copy_from_slice(only),
+            _ => mix(&blocks.iter().map(|b| &b[..]).collect::<Vec<_>>(), out),
+        }
+        next += 1;
+        true
+    };
+    let mut packets = Vec::new();
+    (format.encode)(format.audio_bitrate, &mut read, &mut |packet| packets.push(packet.to_vec()))?;
+    match failed {
+        Some(e) => Err(e),
+        None => Ok(packets),
+    }
+}
+
 fn write(
-    mut snapshot: Snapshot,
+    snapshot: Snapshot,
     sets: &ParameterSets,
     format: &Format,
     seconds: u32,
@@ -115,13 +169,32 @@ fn write(
         enabled: true,
         samples: video_samples(&video, format.fps),
     }];
-    let mut packets = vec![video];
-    for (i, name) in format.audio.iter().enumerate() {
-        let mut audio = of(i as u8 + 1);
-        audio.retain(|p| p.time >= start && p.time <= end);
-        let Some(head) = audio.first() else { continue };
+    let sources = aligned(&snapshot.packets, format.audio.len(), start, end);
+    // The first track is the one that players read: it holds everything.
+    let mut wanted: Vec<(&str, &[Vec<Packet>])> = Vec::new();
+    if sources.len() > 1 {
+        wanted.push(("Tout", &sources));
+    }
+    wanted.extend(format.audio.iter().zip(&sources).map(|(name, s)| (&name[..], std::slice::from_ref(s))));
+    let compressed: Vec<_> = std::thread::scope(|scope| {
+        let snapshot = &snapshot;
+        let work = |s| scope.spawn(move || compress(snapshot, s, format));
+        let threads: Vec<_> = wanted.iter().filter(|(_, s)| s.first().is_some_and(|s| s.len() > 1)).map(|&(n, s)| (n, s, work(s))).collect();
+        threads.into_iter().map(|(n, s, thread)| (n, s[0][0].time, thread.join())).collect()
+    });
+    let mut sounds = Vec::new();
+    for (name, time, result) in compressed {
+        // A clip without one of its sounds is better than no clip.
+        let packets = match result {
+            Ok(Ok(packets)) if packets.len() > 1 => packets,
+            Ok(Err(e)) => {
+                crate::log!("piste {name} perdue : {e}");
+                continue;
+            }
+            _ => continue,
+        };
         tracks.push(Track {
-            name: name.clone(),
+            name: name.into(),
             codec: Codec::Aac {
                 // AAC-LC, 48 kHz, stereo.
                 config: vec![0x11, 0x90],
@@ -130,11 +203,12 @@ fn write(
                 bitrate: format.audio_bitrate,
             },
             timescale: AUDIO_RATE,
-            start_ms: ((head.time - start) / 10_000) as u64,
+            start_ms: ((time - start) / 10_000) as u64,
             enabled: tracks.len() == 1,
-            samples: audio.iter().map(|p| Sample { size: p.size, duration: AUDIO_FRAME, key: true }).collect(),
+            // The first packet only prepares the decoder, and plays as silence.
+            samples: packets[1..].iter().map(|p| Sample { size: p.len() as u32, duration: AUDIO_FRAME, key: true }).collect(),
         });
-        packets.push(audio);
+        sounds.push(packets);
     }
 
     let layout = mp4::layout(&tracks);
@@ -149,8 +223,10 @@ fn write(
     let mut data = Vec::new();
     for chunk in &layout.chunks {
         data.clear();
-        for p in &packets[chunk.track][chunk.first..chunk.first + chunk.count] {
-            snapshot.read(p, &mut data)?;
+        let range = chunk.first..chunk.first + chunk.count;
+        match chunk.track {
+            0 => video[range].iter().try_for_each(|p| snapshot.read(p, &mut data))?,
+            n => sounds[n - 1][1..][range].iter().for_each(|p| data.extend(p)),
         }
         out.write_all(&data)?;
         bytes += data.len() as u64;
@@ -190,5 +266,47 @@ mod tests {
         let video = frames(18_000);
         let total: i64 = video_samples(&video, 60)[..17_999].iter().map(|s| s.duration as i64).sum();
         assert!((total - 17_999 * 1500).abs() <= 1);
+    }
+
+    #[test]
+    fn sources_are_cut_to_the_same_blocks() {
+        let packet = |stream, time| Packet { stream, key: true, time, size: 0, offset: 0 };
+        let packets = [packet(2, 10), packet(0, 15), packet(1, 20), packet(2, 20), packet(1, 30), packet(2, 30), packet(1, 40)];
+        let times = |s: Vec<Vec<Packet>>| s.iter().map(|s| s.iter().map(|p| p.time).collect()).collect::<Vec<Vec<_>>>();
+        assert_eq!(times(aligned(&packets, 2, 0, 100)), [[20, 30], [20, 30]]);
+        assert_eq!(times(aligned(&packets, 1, 25, 35)), [[30]]);
+        assert!(aligned(&packets, 3, 0, 100).iter().all(Vec::is_empty));
+    }
+
+    #[test]
+    fn a_clip_holds_the_mix_then_each_source() {
+        // Fake compression: one byte per block, its first sample.
+        fn encode(_: u32, read: &mut dyn FnMut(&mut Vec<i16>) -> bool, out: &mut dyn FnMut(&[u8])) -> io::Result<()> {
+            let mut block = Vec::new();
+            while read(&mut block) {
+                out(&[block[0] as u8]);
+            }
+            Ok(())
+        }
+        let folder = std::env::temp_dir();
+        let name = |end: &str| folder.join(format!("replik-clip-{}.{end}", std::process::id()));
+        let mut ring = Ring::create(&name("bin"), 1 << 20, i64::MAX / 2).unwrap();
+        for i in 0..60 {
+            ring.push(VIDEO, i % 30 == 0, i * SECOND / 60, &[0xEE; 9]).unwrap();
+            ring.push(1, true, i * SECOND / 60, &[5u8, 0].repeat(2048)).unwrap();
+            // Silence takes no room.
+            ring.push(2, true, i * SECOND / 60, if i < 30 { &[] } else { &[3, 0] }).unwrap();
+        }
+        let format = Format { width: 64, height: 64, fps: 60, audio: vec!["Jeu".into(), "Micro".into()], audio_bitrate: 1, encode };
+        let sets = ParameterSets { sps: vec![0x67, 100, 0, 42], pps: vec![0x68] };
+        write(ring.snapshot().unwrap(), &sets, &format, 60, SECOND, &name("mp4")).unwrap();
+        let file = fs::read(name("mp4")).unwrap();
+        fs::remove_file(name("mp4")).unwrap();
+        let count = |byte: u8| file[file.len() - 60 * 9 - 59 * 3..].iter().filter(|b| **b == byte).count();
+        // 59 blocks each: the first one never plays. Silence of the microphone: 29.
+        assert_eq!((count(0xEE), count(5), count(8), count(3), count(0)), (540, 59 + 29, 30, 30, 29));
+        for name in [&b"Tout"[..], b"Jeu", b"Micro"] {
+            assert!(file.windows(name.len()).any(|w| w == name));
+        }
     }
 }

@@ -58,6 +58,22 @@ impl Timeline {
     }
 }
 
+/// Adds the sources up. Loud ones together would crackle: the peaks are bent
+/// instead of being cut.
+pub fn mix(sources: &[&[i16]], out: &mut [i16]) {
+    const KNEE: f32 = 26_000.0;
+    const ROOM: f32 = 32_767.0 - KNEE;
+    for (i, slot) in out.iter_mut().enumerate() {
+        let sum: i32 = sources.iter().map(|s| s[i] as i32).sum();
+        let loud = sum.unsigned_abs() as f32;
+        *slot = if loud <= KNEE {
+            sum as i16
+        } else {
+            ((KNEE + ROOM * ((loud - KNEE) / ROOM).tanh()) as i16) * sum.signum() as i16
+        };
+    }
+}
+
 /// Undoes the slider of the Windows volume mixer. Under 2 % there is nothing
 /// left worth amplifying.
 pub fn makeup(slider: Option<f32>) -> f32 {
@@ -132,6 +148,14 @@ mod tests {
     fn a_game_turned_down_is_brought_back_to_its_own_level() {
         assert_eq!((makeup(Some(0.25)), makeup(Some(1.0))), (4.0, 1.0));
         assert_eq!((makeup(Some(0.0)), makeup(None)), (1.0, 1.0));
+    }
+
+    #[test]
+    fn loud_sources_together_are_bent_and_not_cut() {
+        let mut out = [0; 4];
+        mix(&[&[100, 20_000, -30_000, 32_767], &[-40, 5_000, -30_000, 32_767]], &mut out);
+        assert_eq!(out[..2], [60, 25_000]);
+        assert!(out[2] < -30_000 && out[3] > 30_000);
     }
 
     #[test]

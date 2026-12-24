@@ -3,7 +3,7 @@
 use std::cell::Cell;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::sync::mpsc::{Sender, channel};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
@@ -25,7 +25,7 @@ use windows::core::{HSTRING, PCWSTR, Result, w};
 use crate::clip::{self, Format, Message, VIDEO};
 use crate::ring::Ring;
 use crate::video::{self, Stats};
-use crate::settings::{self, Settings};
+use crate::settings::{self, App, Settings};
 use crate::system::data_folder;
 use crate::tray::{self, Tray};
 use crate::{audio, game, log, system};
@@ -54,6 +54,7 @@ replik [options]     essai sans icone, qui ignore les reglages enregistres
   --hauteur 1080     hauteur de l'image
   --son 100          volume du jeu, en %
   --micro 100        volume du micro, en % (0 : pas de micro)
+  --applis A,B       autres programmes a enregistrer (aucun par defaut)
   --dossier CHEMIN   ou ranger les clips (Videos\\Replik par defaut)
   --jeu NOM          ne suivre que cet executable (sans .exe)
   --titre TITRE      test : suivre la fenetre qui porte ce titre
@@ -63,6 +64,7 @@ replik [options]     essai sans icone, qui ignore les reglages enregistres
 fn options() -> std::result::Result<Options, String> {
     let mut o = Options::new(Settings::new(system::default_clips()));
     let s = &mut o.settings;
+    s.apps.clear();
     let mut args = std::env::args().skip(1);
     while let Some(name) = args.next() {
         let value = args.next().ok_or_else(|| HELP.to_string())?;
@@ -79,6 +81,10 @@ fn options() -> std::result::Result<Options, String> {
             "--micro" => {
                 s.mic_volume = number(0.0, 400.0)?;
                 s.mic = s.mic_volume > 0;
+            }
+            "--applis" => {
+                let on = |name: &str| App { name: name.into(), on: true, volume: 100 };
+                s.apps = value.split(',').filter(|n| !n.is_empty()).map(on).collect();
             }
             "--dossier" => s.folder = value.clone().into(),
             "--jeu" => o.game = Some(value.trim_end_matches(".exe").to_string()),
@@ -125,6 +131,9 @@ struct Recording {
     capture: JoinHandle<()>,
     sound: JoinHandle<()>,
     packets: Sender<Message>,
+    /// Held by whoever still works on the buffer or on a clip.
+    busy: Sender<()>,
+    idle: Receiver<()>,
     stats: Arc<Stats>,
     started: Instant,
 }
@@ -132,20 +141,27 @@ struct Recording {
 impl Recording {
     fn start(game: game::Game, s: &Settings, epoch: i64, buffer: &std::path::Path) -> std::io::Result<Self> {
         let bitrate = s.megabits * 1_000_000;
+        let sound_config = audio::Config {
+            game_volume: s.game_volume as f32 / 100.0,
+            mic_volume: s.mic.then_some(s.mic_volume as f32 / 100.0),
+            apps: s
+                .apps
+                .iter()
+                .filter(|a| a.on && !a.name.eq_ignore_ascii_case(&game.name))
+                .map(|a| (a.name.clone(), a.volume as f32 / 100.0))
+                .collect(),
+        };
+        let sources = sound_config.sources();
         // Room for the peaks, plus half a minute that a save can read in peace.
-        let capacity = bitrate as u64 / 8 * (s.seconds as u64 + 30) * 3 / 2;
+        let raw_sound = clip::AUDIO_RATE as u64 * 4 * sources.len() as u64;
+        let capacity = (bitrate as u64 / 8 * 3 / 2 + raw_sound) * (s.seconds as u64 + 30);
         let ring = Ring::create(buffer, capacity, (s.seconds as i64 + 5) * 10_000_000)?;
         let (packets, received) = channel();
+        let (busy, idle) = channel();
         let stop = Arc::new(AtomicBool::new(false));
         let stats = Arc::new(Stats::default());
         log!("jeu : {} (pid {})", game.name, game.pid);
 
-        let sound_config = audio::Config {
-            game_volume: s.game_volume as f32 / 100.0,
-            mic_volume: s.mic.then_some(s.mic_volume as f32 / 100.0),
-            bitrate: 192_000,
-        };
-        let tracks = sound_config.tracks();
         let (sender, flag, pid) = (packets.clone(), stop.clone(), game.pid);
         let sound = std::thread::Builder::new().name("son".into()).spawn(move || {
             unsafe {
@@ -162,15 +178,19 @@ impl Recording {
         let config = video::Config { fps: s.fps, height: s.height, bitrate };
         let (sender, flag, shared) = (packets.clone(), stop.clone(), stats.clone());
         let window = game.window.0 as isize;
+        let storing = busy.clone();
         let capture = std::thread::Builder::new().name("capture".into()).spawn(move || {
             unsafe {
                 let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             }
             let opened = |width, height| -> crate::encoder::Sink {
-                let format = Format { width, height, fps: config.fps, audio: tracks, audio_bitrate: sound_config.bitrate };
+                let format = Format { width, height, fps: config.fps, audio: sources, audio_bitrate: 192_000, encode: audio::compress };
                 std::thread::Builder::new()
                     .name("tampon".into())
-                    .spawn(move || clip::store(received, ring, format))
+                    .spawn(move || {
+                        clip::store(received, ring, format);
+                        drop(storing);
+                    })
                     .expect("thread");
                 Box::new(move |time, key, data| {
                     let _ = sender.send(Message::Packet { stream: VIDEO, key, time, data: data.to_vec() });
@@ -180,25 +200,28 @@ impl Recording {
                 log!("capture arretee : {e}");
             }
         })?;
-        Ok(Self { game, stop, capture, sound, packets, stats, started: Instant::now() })
+        Ok(Self { game, stop, capture, sound, packets, busy, idle, stats, started: Instant::now() })
     }
 
     fn save(&self, s: &Settings, epoch: i64) {
         let asked = Instant::now();
         let path = clip_path(&s.folder, &self.game.name);
         let shown = path.display().to_string();
-        let chime = s.chime;
-        let done = move |result: std::io::Result<clip::Saved>| match result {
-            Ok(s) => {
-                let took = asked.elapsed().as_millis();
-                log!("clip : {shown} | {:.1} s | {:.1} Mo | pret en {took} ms", s.seconds, s.bytes as f64 / 1e6);
-                if chime {
-                    unsafe {
-                        let _ = PlaySoundW(w!("SystemAsterisk"), None, SND_ALIAS | SND_ASYNC | SND_NODEFAULT);
+        let (chime, writing) = (s.chime, self.busy.clone());
+        let done = move |result: std::io::Result<clip::Saved>| {
+            let _writing = writing;
+            match result {
+                Ok(s) => {
+                    let took = asked.elapsed().as_millis();
+                    log!("clip : {shown} | {:.1} s | {:.1} Mo | pret en {took} ms", s.seconds, s.bytes as f64 / 1e6);
+                    if chime {
+                        unsafe {
+                            let _ = PlaySoundW(w!("SystemAsterisk"), None, SND_ALIAS | SND_ASYNC | SND_NODEFAULT);
+                        }
                     }
                 }
+                Err(e) => log!("clip impossible : {e}"),
             }
-            Err(e) => log!("clip impossible : {e}"),
         };
         let message = Message::Save { seconds: s.seconds, until: now() - epoch, path, done: Box::new(done) };
         let packets = self.packets.clone();
@@ -212,6 +235,9 @@ impl Recording {
         self.stop.store(true, Relaxed);
         let _ = self.capture.join();
         let _ = self.sound.join();
+        // Until the clips are written and the buffer erased.
+        drop((self.packets, self.busy));
+        let _ = self.idle.recv_timeout(Duration::from_secs(10));
         log!("fin de la capture de {}", self.game.name);
     }
 }

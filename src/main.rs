@@ -6,6 +6,7 @@ mod clip;
 mod library;
 mod logo;
 mod mp4;
+mod programs;
 mod ring;
 mod settings;
 mod timeline;

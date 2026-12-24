@@ -18,6 +18,7 @@ use windows::Win32::System::Variant::VT_BLOB;
 use windows::core::{IUnknown, Interface, Ref, Result, implement};
 
 use crate::clip::{AUDIO_FRAME, AUDIO_RATE};
+use crate::programs;
 use crate::timeline::{Timeline, downmix, makeup};
 
 /// Time left to the sources to deliver before a block is considered complete.
@@ -26,22 +27,22 @@ const DELAY: i64 = AUDIO_RATE as i64 / 5;
 pub const SETTLE_MS: u64 = 350;
 /// How often the volume mixer is read.
 const MIXER_CHECK: Duration = Duration::from_secs(1);
-/// An AAC decoder outputs this much silence before the first real sample.
-const PRIMING: i64 = AUDIO_FRAME as i64;
 const FRAMES: usize = AUDIO_FRAME as usize;
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct Config {
     /// 1.0 leaves the volume unchanged. No microphone when `None`.
     pub game_volume: f32,
     pub mic_volume: Option<f32>,
-    pub bitrate: u32,
+    /// Other programs, by executable name.
+    pub apps: Vec<(String, f32)>,
 }
 
 impl Config {
-    pub fn tracks(&self) -> Vec<String> {
-        let names: &[&str] = if self.mic_volume.is_some() { &["Jeu + micro", "Jeu", "Micro"] } else { &["Jeu"] };
-        names.iter().map(|n| n.to_string()).collect()
+    /// Names of the sources, in the order of their streams.
+    pub fn sources(&self) -> Vec<String> {
+        let mic = self.mic_volume.map(|_| "Micro".to_string());
+        ["Jeu".to_string()].into_iter().chain(mic).chain(self.apps.iter().map(|a| a.0.clone())).collect()
     }
 }
 
@@ -133,27 +134,6 @@ unsafe fn mic_client() -> Result<IAudioClient> {
     unsafe {
         let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
         devices.GetDefaultAudioEndpoint(eCapture, eConsole)?.Activate(CLSCTX_ALL, None)
-    }
-}
-
-/// The game's slider in the Windows volume mixer. The sound reaches us after it,
-/// so without a correction a game turned down would give a quiet clip.
-unsafe fn mixer_slider(devices: &IMMDeviceEnumerator, pid: u32) -> Result<Option<f32>> {
-    unsafe {
-        let mut slider: Option<f32> = None;
-        let outputs = devices.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?;
-        for i in 0..outputs.GetCount()? {
-            let Ok(manager) = outputs.Item(i)?.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else { continue };
-            let sessions = manager.GetSessionEnumerator()?;
-            for j in 0..sessions.GetCount()? {
-                let session: IAudioSessionControl2 = sessions.GetSession(j)?.cast()?;
-                if session.GetProcessId().is_ok_and(|p| p == pid) && session.GetState()? != AudioSessionStateExpired {
-                    let volume = session.cast::<ISimpleAudioVolume>()?.GetMasterVolume()?;
-                    slider = Some(slider.map_or(volume, |v| v.max(volume)));
-                }
-            }
-        }
-        Ok(slider)
     }
 }
 
@@ -284,7 +264,7 @@ impl Aac {
         }
     }
 
-    unsafe fn encode(&mut self, at: i64, samples: &[i16], mut packet: impl FnMut(i64, &[u8])) -> Result<()> {
+    unsafe fn encode(&mut self, at: i64, samples: &[i16], packet: &mut dyn FnMut(&[u8])) -> Result<()> {
         unsafe {
             let bytes = size_of_val(samples) as u32;
             let buffer = MFCreateMemoryBuffer(bytes)?;
@@ -313,72 +293,149 @@ impl Aac {
                 let buffer = target.ConvertToContiguousBuffer()?;
                 let (mut start, mut length) = (std::ptr::null_mut(), 0);
                 buffer.Lock(&mut start, None, Some(&mut length))?;
-                packet(target.GetSampleTime()?, std::slice::from_raw_parts(start, length as usize));
+                packet(std::slice::from_raw_parts(start, length as usize));
                 buffer.Unlock()?;
             }
         }
     }
 }
 
-/// Runs until `stop`. `sink` receives (track number from 1, time, AAC packet).
+/// Compresses a whole track at once, without disturbing the game. See `clip::Encode`.
+pub fn compress(bitrate: u32, read: &mut dyn FnMut(&mut Vec<i16>) -> bool, out: &mut dyn FnMut(&[u8])) -> std::io::Result<()> {
+    let mut run = || unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        let mut encoder = Aac::new(bitrate)?;
+        let (mut block, mut at) = (Vec::new(), 0);
+        while read(&mut block) {
+            encoder.encode(time(at), &block, out)?;
+            at += FRAMES as i64;
+        }
+        Result::Ok(())
+    };
+    run().map_err(std::io::Error::other)
+}
+
+enum Kind {
+    Game(u32),
+    Mic,
+    /// The process being listened to, once the program is found.
+    App(Option<u32>),
+}
+
+/// One of the sounds that make a clip.
+struct Voice {
+    name: String,
+    kind: Kind,
+    volume: f32,
+    source: Option<Source>,
+    slider: Option<f32>,
+    block: [i16; FRAMES * 2],
+}
+
+impl Voice {
+    fn new(name: &str, kind: Kind, volume: f32) -> Self {
+        Self { name: name.into(), kind, volume, source: None, slider: None, block: [0; FRAMES * 2] }
+    }
+
+    /// One missing source must not silence the others.
+    unsafe fn open(&mut self, format: Option<WAVEFORMATEXTENSIBLE>, event: HANDLE) {
+        let source = unsafe {
+            match self.kind {
+                Kind::Mic => {
+                    mic_client().and_then(|c| Source::start(c, None, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, event, self.volume))
+                }
+                Kind::Game(pid) | Kind::App(Some(pid)) => {
+                    process_client(pid).and_then(|c| Source::start(c, format, AUDCLNT_STREAMFLAGS_LOOPBACK, event, self.volume))
+                }
+                Kind::App(None) => return,
+            }
+        };
+        self.source = source.inspect_err(|e| crate::log!("son de {} indisponible : {e}", self.name)).ok();
+    }
+
+    /// The sound reaches us after the slider of the volume mixer: without a
+    /// correction, a game turned down would give a quiet clip.
+    fn follow(&mut self, slider: Option<f32>) {
+        let slider = slider.or(self.slider);
+        if slider != self.slider {
+            let percent = slider.unwrap_or(1.0) * 100.0;
+            crate::log!("{} a {percent:.0} % dans le melangeur de Windows, compense dans le clip", self.name);
+            self.slider = slider;
+        }
+        if let Some(s) = &mut self.source {
+            s.volume = self.volume * makeup(slider);
+        }
+    }
+}
+
+/// Finds the programs that started, stopped, or had their volume changed.
+unsafe fn look_around(voices: &mut [Voice], format: Option<WAVEFORMATEXTENSIBLE>, event: HANDLE) {
+    let sliders = programs::sliders().unwrap_or_default();
+    let has_apps = voices.iter().any(|v| matches!(v.kind, Kind::App(_)));
+    let running = if has_apps { programs::running() } else { Vec::new() };
+    for voice in voices {
+        match voice.kind {
+            Kind::Mic => {}
+            Kind::Game(pid) => {
+                let mine = sliders.iter().filter(|(p, _)| *p == pid).map(|(_, s)| *s);
+                voice.follow(mine.reduce(f32::max));
+            }
+            Kind::App(now) => {
+                let found = programs::family(&running, &sliders, &voice.name);
+                if let Some((pid, _)) = found
+                    && now != Some(pid)
+                {
+                    crate::log!("son de {} : pid {pid}", voice.name);
+                    voice.kind = Kind::App(Some(pid));
+                    unsafe { voice.open(format, event) };
+                }
+                voice.follow(found.and_then(|f| f.1));
+            }
+        }
+    }
+}
+
+/// Runs until `stop`. `sink` receives (source number from 1, time, raw samples),
+/// without any sample when the source is silent.
 pub fn run(pid: u32, config: &Config, epoch: i64, stop: &AtomicBool, mut sink: impl FnMut(u8, i64, &[u8])) -> Result<()> {
     unsafe {
         let event = CreateEventW(None, false, false, None)?;
-        // One missing source must not silence the other.
-        let open = |what: &str, client: Result<IAudioClient>, format, flags, volume| {
-            client
-                .and_then(|c| Source::start(c, format, flags, event, volume))
-                .inspect_err(|e| crate::log!("{what} indisponible : {e}"))
-                .ok()
-        };
         let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
         let format = output_format(&devices).ok();
-        let mut game = open("son du jeu", process_client(pid), format, AUDCLNT_STREAMFLAGS_LOOPBACK, config.game_volume);
-        let mut mic = config.mic_volume.and_then(|v| open("micro", mic_client(), None, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, v));
+        // In the same order as the tracks.
+        let mut voices = vec![Voice::new("jeu", Kind::Game(pid), config.game_volume)];
+        voices.extend(config.mic_volume.map(|v| Voice::new("micro", Kind::Mic, v)));
+        voices.extend(config.apps.iter().map(|(name, volume)| Voice::new(name, Kind::App(None), *volume)));
+        voices.iter_mut().for_each(|v| v.open(format, event));
 
-        let mut encoders = Vec::new();
-        for _ in config.tracks() {
-            encoders.push(Aac::new(config.bitrate)?);
-        }
-        let (mut checked, mut slider) = (None::<Instant>, None);
+        let mut checked = None::<Instant>;
         let mut next = position(crate::app::now() - epoch);
-        let (mut a, mut b, mut both) = ([0i16; FRAMES * 2], [0i16; FRAMES * 2], [0i16; FRAMES * 2]);
+        let mut bytes = Vec::with_capacity(FRAMES * 4);
         while !stop.load(Relaxed) {
             WaitForSingleObject(event, 50);
             if checked.is_none_or(|t| t.elapsed() >= MIXER_CHECK) {
                 checked = Some(Instant::now());
-                let now = mixer_slider(&devices, pid).unwrap_or(None).or(slider);
-                if now != slider {
-                    crate::log!("jeu a {:.0} % dans le melangeur de Windows, compense dans le clip", now.unwrap_or(1.0) * 100.0);
-                    slider = now;
-                }
-                if let Some(s) = &mut game {
-                    s.volume = config.game_volume * makeup(slider);
-                }
+                look_around(&mut voices, format, event);
             }
-            for (what, source) in [("son du jeu", &mut game), ("micro", &mut mic)] {
-                if let Some(s) = source
+            for voice in &mut voices {
+                if let Some(s) = &mut voice.source
                     && let Err(e) = s.read(epoch)
                 {
-                    crate::log!("{what} perdu : {e}");
-                    *source = None;
+                    crate::log!("son de {} perdu : {e}", voice.name);
+                    voice.source = None;
                 }
             }
             while next + FRAMES as i64 + DELAY <= position(crate::app::now() - epoch) {
-                a.fill(0);
-                b.fill(0);
-                if let Some(s) = &mut game {
-                    s.timeline.take(next, &mut a);
-                }
-                if let Some(s) = &mut mic {
-                    s.timeline.take(next, &mut b);
-                }
-                for (m, (x, y)) in both.iter_mut().zip(a.iter().zip(&b)) {
-                    *m = x.saturating_add(*y);
-                }
-                let blocks: &[&[i16]] = if encoders.len() == 1 { &[&a] } else { &[&both, &a, &b] };
-                for (i, (encoder, block)) in encoders.iter_mut().zip(blocks).enumerate() {
-                    encoder.encode(time(next - PRIMING), block, |at, data| sink(i as u8 + 1, at, data))?;
+                for (i, voice) in voices.iter_mut().enumerate() {
+                    bytes.clear();
+                    if let Some(s) = &mut voice.source {
+                        s.timeline.take(next, &mut voice.block);
+                        if voice.block.iter().any(|s| *s != 0) {
+                            bytes.extend(voice.block.iter().flat_map(|s| s.to_le_bytes()));
+                        }
+                    }
+                    sink(i as u8 + 1, time(next), &bytes);
                 }
                 next += FRAMES as i64;
             }

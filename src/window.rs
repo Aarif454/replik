@@ -13,7 +13,7 @@ use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, SW_RESTORE, SetForegr
 use windows::core::{PCWSTR, w};
 
 use crate::library::{self, Item};
-use crate::settings::{self, QUALITIES, Settings};
+use crate::settings::{self, App, QUALITIES, Settings};
 use crate::system;
 
 const BACK: Color32 = Color32::from_rgb(0x13, 0x14, 0x16);
@@ -32,7 +32,8 @@ const TRASH: &str = "\u{E74D}";
 
 /// Clips shown at first, and added by each click on the button below them.
 const PAGE: usize = 60;
-const CONTROLS: f32 = 270.0;
+const CONTROLS: f32 = 300.0;
+const SWITCH: Vec2 = vec2(42.0, 24.0);
 
 fn semibold(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("semibold".into()))
@@ -157,6 +158,8 @@ struct Window {
     /// The folder to look into, for the thread that lists the clips.
     look: Sender<PathBuf>,
     status: Option<String>,
+    /// Programs that could be added to the clips.
+    heard: Vec<String>,
     checked: Instant,
     /// Waiting for a key, once every key has been released.
     asking: Option<bool>,
@@ -223,6 +226,7 @@ impl Window {
             tell,
             look,
             status: system::recorder_status(),
+            heard: Vec::new(),
             checked: Instant::now(),
             asking: None,
             notice: None,
@@ -248,6 +252,9 @@ impl Window {
         if self.checked.elapsed() >= Duration::from_secs(1) {
             self.checked = Instant::now();
             self.status = system::recorder_status();
+            if self.tab == Tab::Settings {
+                self.heard = crate::programs::heard();
+            }
         }
         ctx.request_repaint_after(Duration::from_secs(1));
     }
@@ -413,17 +420,50 @@ impl Window {
                     });
                 });
                 section(ui, "Son", |ui| {
-                    row(ui, "Volume du jeu", "Discord, la musique et le navigateur ne sont pas enregistrés", |ui| {
-                        slider(ui, &mut s.game_volume, 0..=200, "Volume du jeu", |n| format!("{n} %"));
+                    row(ui, "Jeu", "", |ui| {
+                        // Same column as the sliders below, which have a switch.
+                        ui.add_space(SWITCH.x + ui.spacing().item_spacing.x);
+                        volume(ui, &mut s.game_volume, "Volume du jeu");
                     });
-                    row(ui, "Mon micro", "Sur sa propre piste, en plus du mélange", |ui| {
+                    row(ui, "Mon micro", "Ta voix", |ui| {
                         toggle(ui, &mut s.mic, "Mon micro");
+                        if s.mic {
+                            volume(ui, &mut s.mic_volume, "Volume du micro");
+                        }
                     });
-                    if s.mic {
-                        row(ui, "Volume du micro", "", |ui| {
-                            slider(ui, &mut s.mic_volume, 0..=200, "Volume du micro", |n| format!("{n} %"));
+                    let mut removed = None;
+                    for (i, app) in s.apps.iter_mut().enumerate() {
+                        let discord = app.name == settings::DISCORD;
+                        let help = if discord { "Les voix de tes amis et les notifications" } else { "" };
+                        row(ui, &title(&app.name), help, |ui| {
+                            toggle(ui, &mut app.on, &app.name);
+                            if app.on {
+                                volume(ui, &mut app.volume, &format!("Volume de {}", app.name));
+                            } else if !discord && ui.button("Retirer").clicked() {
+                                removed = Some(i);
+                            }
                         });
                     }
+                    if let Some(i) = removed {
+                        s.apps.remove(i);
+                    }
+                    row(ui, "Autre application", "Musique, navigateur… Lance-la d'abord pour la voir ici", |ui| {
+                        ui.menu_button("Ajouter", |ui| {
+                            ui.set_min_width(180.0);
+                            let game = self.status.as_deref().unwrap_or_default();
+                            let known = |n: &str| n.eq_ignore_ascii_case(game) || s.apps.iter().any(|a| a.name.eq_ignore_ascii_case(n));
+                            let new: Vec<_> = self.heard.iter().filter(|n| !known(n)).cloned().collect();
+                            if new.is_empty() {
+                                ui.label(RichText::new("Aucune autre application n'a fait de son").color(WEAK));
+                            }
+                            for name in new {
+                                if ui.button(title(&name)).clicked() {
+                                    s.apps.push(App { name, on: true, volume: 100 });
+                                    ui.close();
+                                }
+                            }
+                        });
+                    });
                 });
                 section(ui, "Image", |ui| {
                     let now = QUALITIES.iter().position(|q| (q.1, q.2) == (s.height, s.megabits));
@@ -588,9 +628,19 @@ fn row(ui: &mut Ui, name: &str, help: &str, control: impl FnOnce(&mut Ui)) {
     control(&mut ui.new_child(UiBuilder::new().max_rect(right).layout(Layout::right_to_left(Align::Center)).id_salt(name)));
 }
 
+fn volume(ui: &mut Ui, value: &mut u32, name: &str) {
+    slider(ui, value, 0..=200, name, |n| format!("{n} %"));
+}
+
+/// "chrome" reads better as "Chrome".
+fn title(name: &str) -> String {
+    let mut letters = name.chars();
+    letters.next().map(|first| first.to_uppercase().chain(letters).collect()).unwrap_or_default()
+}
+
 fn slider(ui: &mut Ui, value: &mut u32, range: std::ops::RangeInclusive<u32>, name: &str, text: impl Fn(u32) -> String) {
-    ui.allocate_ui_with_layout(vec2(74.0, 32.0), Layout::right_to_left(Align::Center), |ui| {
-        ui.set_min_width(74.0);
+    ui.allocate_ui_with_layout(vec2(66.0, 32.0), Layout::right_to_left(Align::Center), |ui| {
+        ui.set_min_width(66.0);
         ui.label(text(*value));
     });
     ui.spacing_mut().slider_width = ui.available_width();
@@ -600,7 +650,7 @@ fn slider(ui: &mut Ui, value: &mut u32, range: std::ops::RangeInclusive<u32>, na
 }
 
 fn toggle(ui: &mut Ui, on: &mut bool, name: &str) -> bool {
-    let (area, answer) = ui.allocate_exact_size(vec2(42.0, 24.0), Sense::click());
+    let (area, answer) = ui.allocate_exact_size(SWITCH, Sense::click());
     if answer.clicked() {
         *on = !*on;
     }

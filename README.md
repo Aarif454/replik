@@ -16,7 +16,7 @@ Pas encore de découpe ni de partage.
 
 - `video.rs` : capture de la fenêtre du jeu par Windows (Windows Graphics Capture). Rien n'est injecté dans le jeu.
 - `encoder.rs` : compression H.264 par la carte graphique (AMD, NVIDIA ou Intel), sans repasser par la RAM.
-- `audio.rs` et `timeline.rs` : son du jeu seul et micro, chacun sur sa piste, plus une piste mélangée.
+- `audio.rs`, `timeline.rs` et `programs.rs` : le jeu, le micro et les applications choisies (Discord…), chacun sur sa piste, plus une piste qui mélange tout. Le son reste brut sur le disque et n'est compressé qu'au moment du clip : le compresseur de Windows prend 11 Mo par piste.
 - `ring.rs` : les dernières minutes vont dans un fichier de taille fixe sur le disque.
 - `clip.rs` et `mp4.rs` : écriture du clip, sans ré-encodage.
 - `app.rs` et `tray.rs` : l'enregistreur, qui reste ouvert, et son icône.

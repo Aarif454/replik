@@ -8,6 +8,18 @@ pub const SECONDS: std::ops::RangeInclusive<u32> = 15..=300;
 /// Name, image height, megabits per second.
 pub const QUALITIES: [(&str, u32, u32); 3] = [("Légère", 720, 6), ("Normale", 1080, 10), ("Haute", 1440, 20)];
 
+/// A program whose sound goes into the clips, besides the game.
+#[derive(Clone, Debug, PartialEq)]
+pub struct App {
+    /// Executable name without its extension.
+    pub name: String,
+    pub on: bool,
+    pub volume: u32,
+}
+
+/// Always offered, since that is where friends talk.
+pub const DISCORD: &str = "Discord";
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     pub seconds: u32,
@@ -18,6 +30,7 @@ pub struct Settings {
     pub game_volume: u32,
     pub mic: bool,
     pub mic_volume: u32,
+    pub apps: Vec<App>,
     pub height: u32,
     pub megabits: u32,
     pub fps: u32,
@@ -34,6 +47,7 @@ impl Settings {
             game_volume: 100,
             mic: true,
             mic_volume: 100,
+            apps: vec![App { name: DISCORD.into(), on: true, volume: 100 }],
             height: 1080,
             megabits: 10,
             fps: 60,
@@ -58,6 +72,15 @@ impl Settings {
                 "volume_jeu" => number(&mut s.game_volume, 0, 400),
                 "micro" => s.mic = value == "oui",
                 "volume_micro" => number(&mut s.mic_volume, 0, 400),
+                "application" => {
+                    let mut parts = value.splitn(3, ' ');
+                    if let (Some(on), Some(Ok(volume)), Some(name)) =
+                        (parts.next(), parts.next().map(str::parse::<u32>), parts.next())
+                    {
+                        s.apps.retain(|a| !a.name.eq_ignore_ascii_case(name));
+                        s.apps.push(App { name: name.into(), on: on == "oui", volume: volume.min(400) });
+                    }
+                }
                 "hauteur" => number(&mut s.height, 240, 2160),
                 "debit" => number(&mut s.megabits, 1, 100),
                 "images_par_seconde" => number(&mut s.fps, 10, 240),
@@ -70,9 +93,14 @@ impl Settings {
 
     pub fn text(&self) -> String {
         let yes = |b| if b { "oui" } else { "non" };
+        let apps: String = self
+            .apps
+            .iter()
+            .map(|a| format!("application = {} {} {}\n", yes(a.on), a.volume, a.name))
+            .collect();
         format!(
             "duree = {}\ntouche = {}\ndossier = {}\nvolume_jeu = {}\nmicro = {}\nvolume_micro = {}\n\
-             hauteur = {}\ndebit = {}\nimages_par_seconde = {}\nson_de_confirmation = {}\n",
+             hauteur = {}\ndebit = {}\nimages_par_seconde = {}\nson_de_confirmation = {}\n{apps}",
             self.seconds,
             self.key,
             self.folder.display(),
@@ -106,9 +134,12 @@ impl Settings {
         kept(self) == kept(other)
     }
 
-    /// Expected size of a clip, in megabytes, with its three audio tracks.
+    /// Expected size of a clip, in megabytes.
     pub fn clip_megabytes(&self) -> u32 {
-        (self.seconds as f64 * (self.megabits as f64 + 0.6) / 8.0).round() as u32
+        // Each source has its track; with several, one more mixes them.
+        let others = self.mic as usize + self.apps.iter().filter(|a| a.on).count();
+        let tracks = if others > 0 { others + 2 } else { 1 };
+        (self.seconds as f64 * (self.megabits as f64 + 0.2 * tracks as f64) / 8.0).round() as u32
     }
 }
 
@@ -138,6 +169,10 @@ mod tests {
             folder: "D:\\Mes clips = été".into(),
             mic: false,
             chime: false,
+            apps: vec![
+                App { name: DISCORD.into(), on: false, volume: 80 },
+                App { name: "Ma Musique 2".into(), on: true, volume: 30 },
+            ],
             ..Settings::new("x".into())
         };
         assert_eq!(Settings::parse(&s.text(), "y".into()), s);
@@ -147,7 +182,7 @@ mod tests {
     fn a_damaged_file_falls_back_to_the_defaults() {
         let d = Settings::new("x".into());
         assert_eq!(Settings::parse("", "x".into()), d);
-        assert_eq!(Settings::parse("duree = beaucoup\nn'importe quoi\ntouche=\ndossier =", "x".into()), d);
+        assert_eq!(Settings::parse("duree = beaucoup\nn'importe quoi\ntouche=\ndossier =\napplication = oui", "x".into()), d);
         assert_eq!(Settings::parse("duree = 99999", "x".into()).seconds, 300);
     }
 
