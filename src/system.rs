@@ -125,18 +125,6 @@ pub fn show_in_folder(path: &Path) {
     let _ = std::process::Command::new("explorer").raw_arg(format!("/select,\"{}\"", path.display())).spawn();
 }
 
-pub fn recycle(path: &Path) -> bool {
-    let mut from: Vec<u16> = HSTRING::from(path).to_vec();
-    from.extend([0, 0]);
-    let mut operation = SHFILEOPSTRUCTW {
-        wFunc: FO_DELETE,
-        pFrom: PCWSTR(from.as_ptr()),
-        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI).0 as u16,
-        ..Default::default()
-    };
-    unsafe { SHFileOperationW(&mut operation) == 0 && !operation.fAnyOperationsAborted.as_bool() }
-}
-
 /// Asks for a folder. Blocks: not for the thread that draws.
 pub fn pick_folder(current: &Path) -> Option<PathBuf> {
     unsafe {

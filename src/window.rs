@@ -23,6 +23,7 @@ const LINE: Color32 = Color32::from_rgb(0x26, 0x29, 0x2D);
 const TEXT: Color32 = Color32::from_rgb(0xED, 0xEE, 0xEF);
 const WEAK: Color32 = Color32::from_rgb(0x9C, 0xA1, 0xA8);
 const ACCENT: Color32 = Color32::from_rgb(0xFF, 0x6B, 0x4A);
+const DANGER: Color32 = Color32::from_rgb(0xC2, 0x2F, 0x2F);
 /// Text on the accent colour: white would be hard to read.
 const ON_ACCENT: Color32 = Color32::from_rgb(0x2A, 0x0E, 0x06);
 
@@ -163,6 +164,8 @@ struct Window {
     checked: Instant,
     /// Waiting for a key, once every key has been released.
     asking: Option<bool>,
+    /// The clip about to be deleted, until the user confirms.
+    doomed: Option<PathBuf>,
     /// Short message at the bottom, and when it appeared.
     notice: Option<(String, Instant)>,
     picture: Option<String>,
@@ -229,6 +232,7 @@ impl Window {
             heard: Vec::new(),
             checked: Instant::now(),
             asking: None,
+            doomed: None,
             notice: None,
             picture,
             frames: 0,
@@ -342,7 +346,10 @@ impl Window {
             });
             return;
         }
-        let mut removed = None;
+        if ui.input(|i| i.key_pressed(Key::Escape)) {
+            self.doomed = None;
+        }
+        let mut answer = None;
         let today = system::today();
         ScrollArea::vertical().auto_shrink(false).content_margin(Margin::symmetric(24, 20)).show(ui, |ui| {
             const GAP: f32 = 18.0;
@@ -353,8 +360,10 @@ impl Window {
             for row in clips[..clips.len().min(self.limit)].chunks(columns as usize) {
                 ui.horizontal_top(|ui| {
                     for clip in row {
-                        if show_clip(ui, clip, self.pictures.get(&clip.path), card, today) {
-                            removed = Some(clip.path.clone());
+                        let doomed = self.doomed.as_ref() == Some(&clip.path);
+                        let asked = show_clip(ui, clip, self.pictures.get(&clip.path), card, today, doomed);
+                        if let Some(asked) = asked {
+                            answer = Some((asked, clip.path.clone()));
                         }
                     }
                 });
@@ -367,14 +376,21 @@ impl Window {
                 });
             }
         });
-        if let Some(path) = removed {
-            let text = if system::recycle(&path) {
-                self.clips.as_mut().unwrap().retain(|c| c.path != path);
-                "Clip mis à la corbeille"
-            } else {
-                "Ce clip n'a pas pu être supprimé. Il est peut-être ouvert ailleurs."
-            };
-            self.notice = Some((text.into(), Instant::now()));
+        match answer {
+            Some((Answer::Ask, path)) => self.doomed = Some(path),
+            Some((Answer::Keep, _)) => self.doomed = None,
+            Some((Answer::Delete, path)) => {
+                self.doomed = None;
+                let text = match std::fs::remove_file(&path) {
+                    Ok(()) => {
+                        self.clips.as_mut().unwrap().retain(|c| c.path != path);
+                        "Clip supprimé"
+                    }
+                    Err(_) => "Ce clip n'a pas pu être supprimé. Il est peut-être ouvert ailleurs.",
+                };
+                self.notice = Some((text.into(), Instant::now()));
+            }
+            None => {}
         }
     }
 
@@ -539,8 +555,21 @@ impl eframe::App for Window {
     }
 }
 
-/// One clip. True when the user throws it away.
-fn show_clip(ui: &mut Ui, clip: &Item, picture: Option<&TextureHandle>, width: f32, today: [i64; 3]) -> bool {
+enum Answer {
+    Ask,
+    Keep,
+    Delete,
+}
+
+/// One clip, and what the user wants to do about deleting it.
+fn show_clip(
+    ui: &mut Ui,
+    clip: &Item,
+    picture: Option<&TextureHandle>,
+    width: f32,
+    today: [i64; 3],
+    doomed: bool,
+) -> Option<Answer> {
     let height = (width * 9.0 / 16.0).round();
     let (area, _) = ui.allocate_exact_size(vec2(width, height + 54.0), Sense::hover());
     let image = Rect::from_min_size(area.min, vec2(width, height));
@@ -555,7 +584,7 @@ fn show_clip(ui: &mut Ui, clip: &Item, picture: Option<&TextureHandle>, width: f
         let uv = Rect::from_center_size(pos2(0.5, 0.5), image.size() / shown);
         painter.add(epaint::RectShape::filled(image, 9.0, Color32::WHITE).with_texture(picture.id(), uv));
     }
-    if answer.hovered() || answer.has_focus() {
+    if !doomed && (answer.hovered() || answer.has_focus()) {
         painter.rect_filled(image, 9.0, Color32::from_black_alpha(90));
         painter.circle_filled(image.center(), 25.0, ACCENT);
         painter.text(image.center() + vec2(1.0, 0.0), Align2::CENTER_CENTER, PLAY, icons(20.0), ON_ACCENT);
@@ -567,7 +596,20 @@ fn show_clip(ui: &mut Ui, clip: &Item, picture: Option<&TextureHandle>, width: f
         painter.rect_filled(badge, 5.0, Color32::from_black_alpha(190));
         painter.galley(badge.center() - galley.size() / 2.0, galley, TEXT);
     }
-    if answer.clicked() {
+    let mut wanted = None;
+    if doomed {
+        painter.rect_filled(image, 9.0, Color32::from_black_alpha(215));
+        let question = image.center() - vec2(0.0, 24.0);
+        painter.text(question, Align2::CENTER_CENTER, "Supprimer définitivement ?", semibold(14.5), TEXT);
+        let place = |x: f32| Rect::from_center_size(image.center() + vec2(x, 20.0), vec2(100.0, 34.0));
+        if ui.place(place(-55.0), Button::new("Annuler")).clicked() {
+            wanted = Some(Answer::Keep);
+        }
+        let delete = RichText::new("Supprimer").font(semibold(14.0)).color(TEXT);
+        if ui.place(place(55.0), Button::new(delete).fill(DANGER)).clicked() {
+            wanted = Some(Answer::Delete);
+        }
+    } else if answer.clicked() {
         system::open(&clip.path);
     }
 
@@ -596,7 +638,10 @@ fn show_clip(ui: &mut Ui, clip: &Item, picture: Option<&TextureHandle>, width: f
     if action(FOLDER, 50.0, "Voir dans le dossier") {
         system::show_in_folder(&clip.path);
     }
-    action(TRASH, 16.0, "Mettre à la corbeille")
+    if action(TRASH, 16.0, "Supprimer") {
+        wanted = Some(Answer::Ask);
+    }
+    wanted
 }
 
 fn section(ui: &mut Ui, title: &str, content: impl FnOnce(&mut Ui)) {
