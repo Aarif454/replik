@@ -12,8 +12,11 @@ pub struct Item {
     pub taken: Option<[i64; 6]>,
     pub seconds: Option<u32>,
     pub bytes: u64,
+    pub cut: bool,
     pub modified: SystemTime,
 }
+
+const CUT: &str = " coupé";
 
 /// "gmod 2026-12-24 16-06-11" gives its last six numbers.
 fn date_in(name: &str) -> Option<[i64; 6]> {
@@ -58,6 +61,7 @@ fn read(path: PathBuf) -> Option<Item> {
     let folder = path.parent()?.file_name()?.to_string_lossy().into_owned();
     let taken = date_in(&name);
     Some(Item {
+        cut: name.contains(CUT),
         game: if taken.is_some() { folder } else { name },
         taken,
         seconds: crate::mp4::duration_ms(&head).map(|ms| (ms as f64 / 1000.0).round() as u32),
@@ -65,6 +69,20 @@ fn read(path: PathBuf) -> Option<Item> {
         modified: about.modified().ok()?,
         path,
     })
+}
+
+/// A free name for a cut copy. The date stays at the end, where it is read.
+pub fn cut_name(path: &Path) -> PathBuf {
+    let name = path.file_stem().unwrap_or_default().to_string_lossy();
+    let at = if date_in(&name).is_some() { name.len() - 20 } else { name.len() };
+    let base = name[..at].split(CUT).next().unwrap_or_default();
+    (1..)
+        .map(|n| {
+            let number = if n > 1 { format!(" {n}") } else { String::new() };
+            path.with_file_name(format!("{base}{CUT}{number}{}.mp4", &name[at..]))
+        })
+        .find(|p| !p.exists())
+        .unwrap()
 }
 
 /// Clips are stored one folder deep, by game. Most recent first.
@@ -90,6 +108,14 @@ mod tests {
         assert_eq!(date_in("mon meilleur moment"), None);
         assert_eq!(date_in("été"), None);
         assert_eq!(date_in("ééééééééééé"), None);
+    }
+
+    #[test]
+    fn a_cut_copy_keeps_its_date() {
+        let name = |n: &str| cut_name(Path::new(n)).to_string_lossy().into_owned();
+        assert_eq!(name("a/gmod 2026-12-24 16-06-11.mp4"), "a/gmod coupé 2026-12-24 16-06-11.mp4");
+        assert_eq!(name("a/gmod coupé 2026-12-24 16-06-11.mp4"), "a/gmod coupé 2026-12-24 16-06-11.mp4");
+        assert_eq!(name("a/fou rire.mp4"), "a/fou rire coupé.mp4");
     }
 
     #[test]

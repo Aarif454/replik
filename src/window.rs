@@ -12,22 +12,24 @@ use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, SW_RESTORE, SetForegroundWindow, ShowWindow};
 use windows::core::{PCWSTR, w};
 
+use crate::editor::{Editor, Outcome};
 use crate::library::{self, Item};
 use crate::settings::{self, App, QUALITIES, Settings};
 use crate::system;
 
 const BACK: Color32 = Color32::from_rgb(0x13, 0x14, 0x16);
-const CARD: Color32 = Color32::from_rgb(0x1C, 0x1E, 0x21);
-const RAISED: Color32 = Color32::from_rgb(0x2A, 0x2D, 0x32);
+pub const CARD: Color32 = Color32::from_rgb(0x1C, 0x1E, 0x21);
+pub const RAISED: Color32 = Color32::from_rgb(0x2A, 0x2D, 0x32);
 const LINE: Color32 = Color32::from_rgb(0x26, 0x29, 0x2D);
-const TEXT: Color32 = Color32::from_rgb(0xED, 0xEE, 0xEF);
-const WEAK: Color32 = Color32::from_rgb(0x9C, 0xA1, 0xA8);
-const ACCENT: Color32 = Color32::from_rgb(0xFF, 0x6B, 0x4A);
-const DANGER: Color32 = Color32::from_rgb(0xC2, 0x2F, 0x2F);
+pub const TEXT: Color32 = Color32::from_rgb(0xED, 0xEE, 0xEF);
+pub const WEAK: Color32 = Color32::from_rgb(0x9C, 0xA1, 0xA8);
+pub const ACCENT: Color32 = Color32::from_rgb(0xFF, 0x6B, 0x4A);
+pub const DANGER: Color32 = Color32::from_rgb(0xC2, 0x2F, 0x2F);
 /// Text on the accent colour: white would be hard to read.
-const ON_ACCENT: Color32 = Color32::from_rgb(0x2A, 0x0E, 0x06);
+pub const ON_ACCENT: Color32 = Color32::from_rgb(0x2A, 0x0E, 0x06);
 
-const PLAY: &str = "\u{E768}";
+pub const PLAY: &str = "\u{E768}";
+const CUT: &str = "\u{E8C6}";
 const FOLDER: &str = "\u{E838}";
 const TRASH: &str = "\u{E74D}";
 
@@ -36,11 +38,11 @@ const PAGE: usize = 60;
 const CONTROLS: f32 = 300.0;
 const SWITCH: Vec2 = vec2(42.0, 24.0);
 
-fn semibold(size: f32) -> FontId {
+pub fn semibold(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("semibold".into()))
 }
 
-fn icons(size: f32) -> FontId {
+pub fn icons(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("icons".into()))
 }
 
@@ -164,6 +166,7 @@ struct Window {
     checked: Instant,
     /// Waiting for a key, once every key has been released.
     asking: Option<bool>,
+    editor: Option<Editor>,
     /// The clip about to be deleted, until the user confirms.
     doomed: Option<PathBuf>,
     /// Short message at the bottom, and when it appeared.
@@ -232,6 +235,7 @@ impl Window {
             heard: Vec::new(),
             checked: Instant::now(),
             asking: None,
+            editor: None,
             doomed: None,
             notice: None,
             picture,
@@ -244,6 +248,9 @@ impl Window {
             match news {
                 News::Clips(clips) => {
                     self.pictures.retain(|path, _| clips.iter().any(|c| c.path == *path));
+                    if self.picture.as_ref().is_some_and(|p| p.contains("couper")) && self.editor.is_none() {
+                        self.editor = clips.first().and_then(|c| Editor::open(ctx, c.clone()).ok());
+                    }
                     self.clips = Some(clips);
                 }
                 News::Picture(path, image) => {
@@ -316,6 +323,7 @@ impl Window {
                 }
                 if answer.on_hover_cursor(CursorIcon::PointingHand).clicked() {
                     self.tab = tab;
+                    self.editor = None;
                 }
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -377,6 +385,14 @@ impl Window {
             }
         });
         match answer {
+            Some((Answer::Cut, path)) => {
+                let clip = self.clips.iter().flatten().find(|c| c.path == path).cloned();
+                match clip.map(|c| Editor::open(ui.ctx(), c)) {
+                    Some(Ok(editor)) => self.editor = Some(editor),
+                    Some(Err(e)) => self.notice = Some((e, Instant::now())),
+                    None => {}
+                }
+            }
             Some((Answer::Ask, path)) => self.doomed = Some(path),
             Some((Answer::Keep, _)) => self.doomed = None,
             Some((Answer::Delete, path)) => {
@@ -538,6 +554,14 @@ impl eframe::App for Window {
         let bar = Frame::new().fill(CARD).inner_margin(Margin::symmetric(24, 0));
         Panel::top("entete").exact_size(56.0).frame(bar).show_separator_line(false).show(ui, |ui| self.header(ui));
         CentralPanel::no_frame().frame(Frame::new().fill(BACK)).show(ui, |ui| match self.tab {
+            Tab::Clips if self.editor.is_some() => {
+                if let Some(outcome) = self.editor.as_mut().unwrap().show(ui) {
+                    self.editor = None;
+                    if let Outcome::Done(text) = outcome {
+                        self.notice = Some((text, Instant::now()));
+                    }
+                }
+            }
             Tab::Clips => self.clips(ui),
             Tab::Settings => self.options(ui),
         });
@@ -556,6 +580,7 @@ impl eframe::App for Window {
 }
 
 enum Answer {
+    Cut,
     Ask,
     Keep,
     Delete,
@@ -613,7 +638,7 @@ fn show_clip(
         system::open(&clip.path);
     }
 
-    let buttons = 72.0;
+    let buttons = 106.0;
     let line = |y: f32| Rect::from_min_size(pos2(area.left() + 2.0, image.bottom() + y), vec2(width - buttons, 20.0));
     let put = |ui: &mut Ui, area: Rect, text: RichText| {
         let mut place = ui.new_child(UiBuilder::new().max_rect(area).layout(Layout::left_to_right(Align::Center)));
@@ -621,7 +646,8 @@ fn show_clip(
     };
     put(ui, line(8.0), RichText::new(&clip.game).font(semibold(14.5)));
     let size = format!("{} Mo", (clip.bytes as f64 / 1e6).ceil());
-    let about = clip.taken.map_or(size.clone(), |t| format!("{}  ·  {size}", library::when(t, today)));
+    let cut = if clip.cut { "Coupé  ·  " } else { "" };
+    let about = clip.taken.map_or(size.clone(), |t| format!("{cut}{}  ·  {size}", library::when(t, today)));
     put(ui, line(28.0), RichText::new(about).size(12.5).color(WEAK));
 
     let action = |icon: &str, from_right: f32, name: &str| {
@@ -635,6 +661,9 @@ fn show_clip(
         ui.painter().text(place.center(), Align2::CENTER_CENTER, icon, icons(15.0), if bright { TEXT } else { WEAK });
         answer.on_hover_text(name).clicked()
     };
+    if action(CUT, 84.0, "Couper") {
+        wanted = Some(Answer::Cut);
+    }
     if action(FOLDER, 50.0, "Voir dans le dossier") {
         system::show_in_folder(&clip.path);
     }
@@ -724,6 +753,6 @@ fn choice(ui: &mut Ui, names: &[&str], now: Option<usize>) -> Option<usize> {
     clicked
 }
 
-fn primary(ui: &mut Ui, text: &str) -> Response {
+pub fn primary(ui: &mut Ui, text: &str) -> Response {
     ui.add(Button::new(RichText::new(text).font(semibold(14.0)).color(ON_ACCENT)).fill(ACCENT))
 }

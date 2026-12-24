@@ -206,7 +206,7 @@ fn write(
             },
             timescale: AUDIO_RATE,
             start_ms: ((time - start) / 10_000) as u64,
-            enabled: tracks.len() == 1,
+                enabled: tracks.len() == 1,
             // The first packet only prepares the decoder, and plays as silence.
             samples: packets[1..].iter().map(|p| Sample { size: p.len() as u32, duration: AUDIO_FRAME, key: true }).collect(),
         });

@@ -47,6 +47,7 @@ impl Options {
 
 const HELP: &str = "replik               enregistreur, avec son icone pres de l'horloge
 replik --fenetre     reglages et clips
+replik --couper DE VERS DEBUT FIN     coupe un clip, en secondes
 replik [options]     essai sans icone, qui ignore les reglages enregistres
   --duree 120        secondes gardees en arriere (15 a 300)
   --debit 10         megabits par seconde
@@ -337,6 +338,19 @@ pub fn run() -> Result<()> {
     match first.as_deref() {
         Some("--fenetre") => {
             crate::window::run();
+            Ok(())
+        }
+        Some("--couper") => {
+            let args: Vec<_> = std::env::args().skip(2).collect();
+            if let [from, to, start, end] = &args[..]
+                && let (Ok(start), Ok(end)) = (start.parse(), end.parse())
+            {
+                let asked = Instant::now();
+                let result = crate::cut::cut(from.as_ref(), to.as_ref(), start, end, crate::recode::recode);
+                log!("coupe exacte : {result:?} en {} ms", asked.elapsed().as_millis());
+            } else {
+                println!("{HELP}");
+            }
             Ok(())
         }
         None | Some("--discret") => {

@@ -4,7 +4,7 @@ Enregistreur de clips de jeu pour Windows : léger, sans réseau social, sans pu
 Il garde les dernières minutes en mémoire tournante, et une touche en fait un clip.
 
 **État : prototype utilisable.** Une icône près de l'horloge, une fenêtre pour les clips et les réglages.
-Pas encore de découpe ni de partage.
+Découpe d'un clip avec aperçu. Pas encore de partage.
 
 ## Objectifs
 
@@ -21,6 +21,7 @@ Pas encore de découpe ni de partage.
 - `clip.rs` et `mp4.rs` : écriture du clip, sans ré-encodage.
 - `app.rs` et `tray.rs` : l'enregistreur, qui reste ouvert, et son icône.
 - `window.rs` : la fenêtre. C'est un processus à part, qui ne coûte rien une fois fermé.
+- `editor.rs`, `player.rs`, `cut.rs` et `recode.rs` : la découpe. Seules les images avant la prochaine image clé (2 s au plus) sont réencodées, le reste est copié. Les lecteurs de Windows ignorent les débuts cachés (`elst`), d'où ce choix.
 - `settings.rs` : les réglages, dans `%LOCALAPPDATA%\Replik\reglages.txt`. La fenêtre écrit ce fichier, l'enregistreur le surveille.
 
 ## Fabriquer et essayer (depuis WSL)

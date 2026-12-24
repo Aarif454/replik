@@ -3,6 +3,7 @@
 #![cfg_attr(not(windows), allow(dead_code))]
 
 mod clip;
+mod cut;
 mod library;
 mod logo;
 mod mp4;
@@ -16,9 +17,15 @@ mod app;
 #[cfg(windows)]
 mod audio;
 #[cfg(windows)]
+mod editor;
+#[cfg(windows)]
 mod encoder;
 #[cfg(windows)]
 mod game;
+#[cfg(windows)]
+mod player;
+#[cfg(windows)]
+mod recode;
 #[cfg(windows)]
 mod system;
 #[cfg(windows)]
