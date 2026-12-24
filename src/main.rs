@@ -5,6 +5,7 @@
 mod clip;
 mod cut;
 mod library;
+mod links;
 mod logo;
 mod mp4;
 mod programs;
@@ -18,11 +19,17 @@ mod app;
 #[cfg(windows)]
 mod audio;
 #[cfg(windows)]
+mod cloud;
+#[cfg(windows)]
 mod editor;
 #[cfg(windows)]
 mod encoder;
 #[cfg(windows)]
 mod game;
+#[cfg(windows)]
+mod http;
+#[cfg(windows)]
+mod install;
 #[cfg(windows)]
 mod player;
 #[cfg(windows)]

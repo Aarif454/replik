@@ -4,7 +4,7 @@ Enregistreur de clips de jeu pour Windows : léger, sans réseau social, sans pu
 Il garde les dernières minutes en mémoire tournante, et une touche en fait un clip.
 
 **État : prototype utilisable.** Une icône près de l'horloge, une fenêtre pour les clips et les réglages.
-Découpe d'un clip avec aperçu, copie légère pour Discord. Pas encore de partage par lien.
+Découpe d'un clip avec aperçu, copie légère pour Discord, liens de partage valables 5 jours.
 
 ## Objectifs
 
@@ -23,6 +23,8 @@ Découpe d'un clip avec aperçu, copie légère pour Discord. Pas encore de part
 - `window.rs` : la fenêtre. C'est un processus à part, qui ne coûte rien une fois fermé.
 - `editor.rs`, `player.rs`, `cut.rs` et `recode.rs` : la découpe. Seules les images avant la prochaine image clé (2 s au plus) sont réencodées, le reste est copié. Les lecteurs de Windows ignorent les débuts cachés (`elst`), d'où ce choix.
 - `share.rs` : la copie pour Discord. Elle choisit la définition selon la durée et la taille permise, et ne garde que le son mélangé.
+- `links.rs`, `http.rs` et `cloud.rs` : les liens de partage. Tout ce qui vient d'une page web ou du service est vérifié dans `links.rs`.
+- `install.rs` : installation, désinstallation et mises à jour. L'enregistreur n'utilise jamais le réseau : il lance `replik.exe --maj`, qui se termine aussitôt.
 - `settings.rs` : les réglages, dans `%LOCALAPPDATA%\Replik\reglages.txt`. La fenêtre écrit ce fichier, l'enregistreur le surveille.
 
 ## Fabriquer et essayer (depuis WSL)
@@ -40,3 +42,26 @@ Pour essayer sans toucher à ses réglages : variable `REPLIK_DONNEES` (autre do
 onglet réglages si le nom contient « reglages ») et `REPLIK_TAILLE` (`980x680`).
 `outils/mesure.ps1` compare les FPS d'un jeu sans enregistreur, avec Medal et avec Replik.
 Le journal est dans `%LOCALAPPDATA%\Replik\replik.log`.
+
+## Le service de partage (`serveur/`)
+
+Un Worker Cloudflare, une base D1 et un espace R2, tous sur l'offre gratuite : https://replik.replik-serveur.workers.dev
+
+- Envoyer demande un code, dont le service ne garde que l'empreinte. L'administrateur crée ceux de ses amis dans les réglages de Replik.
+- Regarder ou télécharger demande seulement le lien. Il expire au bout de 5 jours (`JOURS` dans `src/index.js`).
+- Au-delà de 9 Go en tout (`LIMITE`), les envois sont refusés : l'offre gratuite s'arrête à 10 Go.
+
+```bash
+cd serveur && npm install
+npm test                                       # essais en local, sans Internet
+npx wrangler deploy                            # mise en ligne
+npx wrangler d1 migrations apply replik --remote   # après un changement de la base
+node essai-en-ligne.mjs https://replik.replik-serveur.workers.dev ~/.config/replik/code-admin
+```
+
+## Publier une version
+
+Changer `version` dans `Cargo.toml`, puis `outils/publier.sh`. Les Replik installés prennent la nouvelle version dans les 4 heures, hors jeu.
+
+Deux fichiers ne sont **pas** dans ce dépôt et doivent être sauvegardés : `~/.config/replik/maj.pem` (signe les mises à jour,
+sans elle les Replik installés n'en acceptent plus aucune) et `~/.config/replik/code-admin` (accès administrateur).

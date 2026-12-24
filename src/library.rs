@@ -13,6 +13,8 @@ pub struct Item {
     pub seconds: Option<u32>,
     pub bytes: u64,
     pub cut: bool,
+    /// Sent by a friend.
+    pub received: bool,
     pub modified: SystemTime,
 }
 
@@ -60,9 +62,16 @@ fn read(path: PathBuf) -> Option<Item> {
     let name = path.file_stem()?.to_string_lossy().into_owned();
     let folder = path.parent()?.file_name()?.to_string_lossy().into_owned();
     let taken = date_in(&name);
+    let received = folder == crate::links::RECEIVED;
     Some(Item {
         cut: name.contains(CUT),
-        game: if taken.is_some() { folder } else { name },
+        // The clips of friends share one folder: the game is in their name.
+        game: match taken {
+            Some(_) if received => parts(&name).0,
+            Some(_) => folder,
+            None => name,
+        },
+        received,
         taken,
         seconds: crate::mp4::duration_ms(&head).map(|ms| (ms as f64 / 1000.0).round() as u32),
         bytes: about.len(),
@@ -71,15 +80,28 @@ fn read(path: PathBuf) -> Option<Item> {
     })
 }
 
+/// "gmod coupé 2026-12-24 16-06-11" gives "gmod" and its date, as it is written.
+pub fn parts(name: &str) -> (String, String) {
+    let at = if date_in(name).is_some() { name.len() - 19 } else { name.len() };
+    let game = name[..at].split(CUT).next().unwrap_or_default().trim();
+    (game.to_string(), name[at..].to_string())
+}
+
+/// This path, or one next to it if it is taken.
+pub fn free_name(path: &Path) -> PathBuf {
+    let name = path.file_stem().unwrap_or_default().to_string_lossy();
+    let (game, date) = parts(&name);
+    let other = |n: u32| path.with_file_name(format!("{game} {n} {date}").trim_end().to_string() + ".mp4");
+    std::iter::once(path.to_path_buf()).chain((2..).map(other)).find(|p| !p.exists()).unwrap()
+}
+
 /// A free name for a cut copy. The date stays at the end, where it is read.
 pub fn cut_name(path: &Path) -> PathBuf {
-    let name = path.file_stem().unwrap_or_default().to_string_lossy();
-    let at = if date_in(&name).is_some() { name.len() - 20 } else { name.len() };
-    let base = name[..at].split(CUT).next().unwrap_or_default();
+    let (game, date) = parts(&path.file_stem().unwrap_or_default().to_string_lossy());
     (1..)
         .map(|n| {
             let number = if n > 1 { format!(" {n}") } else { String::new() };
-            path.with_file_name(format!("{base}{CUT}{number}{}.mp4", &name[at..]))
+            path.with_file_name(format!("{game}{CUT}{number} {date}").trim().to_string() + ".mp4")
         })
         .find(|p| !p.exists())
         .unwrap()
@@ -116,6 +138,9 @@ mod tests {
         assert_eq!(name("a/gmod 2026-12-24 16-06-11.mp4"), "a/gmod coupé 2026-12-24 16-06-11.mp4");
         assert_eq!(name("a/gmod coupé 2026-12-24 16-06-11.mp4"), "a/gmod coupé 2026-12-24 16-06-11.mp4");
         assert_eq!(name("a/fou rire.mp4"), "a/fou rire coupé.mp4");
+        // Names chosen by someone else.
+        assert_eq!(name("a/2026-12-24 16-06-11.mp4"), "a/coupé 2026-12-24 16-06-11.mp4");
+        assert_eq!(name("a/é2026-12-24 16-06-11.mp4"), "a/é coupé 2026-12-24 16-06-11.mp4");
     }
 
     #[test]
@@ -134,9 +159,15 @@ mod tests {
         std::fs::write(root.join("gmod/gmod 2026-12-24 16-06-11.mp4"), b"x").unwrap();
         std::fs::write(root.join("gmod/gmod 2026-12-24 16-06-12.part"), b"x").unwrap();
         std::fs::write(root.join("renomme.mp4"), b"x").unwrap();
+        std::fs::create_dir_all(root.join("Reçus")).unwrap();
+        std::fs::write(root.join("Reçus/Rust 2026-12-24 16-06-11.mp4"), b"x").unwrap();
+        let taken = root.join("Reçus/Rust 2026-12-24 16-06-11.mp4");
+        assert!(free_name(&taken).ends_with("Reçus/Rust 2 2026-12-24 16-06-11.mp4"));
+        assert_eq!(free_name(&root.join("libre.mp4")), root.join("libre.mp4"));
+        assert_eq!(scan(&root).iter().filter(|i| i.received).count(), 1);
         let mut games: Vec<_> = scan(&root).into_iter().map(|i| i.game).collect();
         games.sort();
         std::fs::remove_dir_all(&root).unwrap();
-        assert_eq!(games, ["gmod", "renomme"]);
+        assert_eq!(games, ["Rust", "gmod", "renomme"]);
     }
 }

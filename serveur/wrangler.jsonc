@@ -1,0 +1,12 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "replik",
+  "main": "src/index.js",
+  "compatibility_date": "2026-12-01",
+  "workers_dev": true,
+  "preview_urls": false,
+  // Chaque nuit : efface les clips expirés et les envois abandonnés.
+  "triggers": { "crons": ["17 4 * * *"] },
+  "r2_buckets": [{ "binding": "CLIPS", "bucket_name": "replik-clips" }],
+  "d1_databases": [{ "binding": "BASE", "database_name": "replik", "database_id": "cf02bdc5-3869-4bad-88f8-2559bfd7b82a" }]
+}

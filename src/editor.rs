@@ -42,6 +42,8 @@ pub struct Editor {
     /// The next click replaces the original.
     sure: bool,
     saving: Option<Receiver<Result<String, String>>>,
+    /// The original is gone, or about to be.
+    pub replaced: bool,
 }
 
 fn image(p: &Picture) -> ColorImage {
@@ -83,6 +85,7 @@ impl Editor {
             grip: None,
             sure: false,
             saving: None,
+            replaced: false,
         })
     }
 
@@ -121,7 +124,16 @@ impl Editor {
         player.play();
     }
 
+    pub fn saving(&self) -> bool {
+        self.saving.is_some()
+    }
+
+    pub fn path(&self) -> &std::path::Path {
+        &self.clip.path
+    }
+
     fn save(&mut self, ctx: &Context, replace: bool) {
+        self.replaced = replace;
         let from = self.clip.path.clone();
         let to = if replace { from.clone() } else { library::cut_name(&from) };
         if replace {
@@ -151,6 +163,7 @@ impl Editor {
         if let Some(saving) = &self.saving
             && let Ok(result) = saving.try_recv()
         {
+            self.replaced &= result.is_ok();
             return Some(Outcome::Done(result.unwrap_or_else(|e| e)));
         }
         if self.player.as_ref().is_some_and(Player::failed) {

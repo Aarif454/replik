@@ -28,7 +28,7 @@ use crate::video::{self, Stats};
 use crate::settings::{self, App, Settings};
 use crate::system::data_folder;
 use crate::tray::{self, Tray};
-use crate::{audio, game, log, system};
+use crate::{audio, game, install, log, system};
 
 struct Options {
     settings: Settings,
@@ -45,7 +45,7 @@ impl Options {
     }
 }
 
-const HELP: &str = "replik               enregistreur, avec son icone pres de l'horloge
+const HELP: &str = "replik               enregistreur, avec son icone pres de l'horloge (s'installe la premiere fois)
 replik --fenetre     reglages et clips
 replik --couper DE VERS DEBUT FIN     coupe un clip, en secondes
 replik --alleger DE VERS MO           copie legere d'un clip
@@ -375,12 +375,53 @@ pub fn run() -> Result<()> {
             }
             Ok(())
         }
-        None | Some("--discret") => {
+        Some("--lien") => {
+            // Given by a web page: kept only if it is one of the known orders.
+            let address = std::env::args().nth(2).unwrap_or_default();
+            if crate::links::order(&address).is_some() {
+                system::leave_order(&address);
+                crate::window::run();
+            }
+            Ok(())
+        }
+        Some("--maj") => {
+            let _ = std::fs::create_dir_all(data_folder());
+            *crate::LOG.lock().unwrap() = std::fs::File::create(data_folder().join("maj.log")).ok();
+            match install::update() {
+                Ok(Some(version)) => log!("version {version} installee"),
+                Ok(None) => log!("deja a jour : {}", env!("CARGO_PKG_VERSION")),
+                Err(e) => log!("mise a jour impossible : {e}"),
+            }
+            Ok(())
+        }
+        Some("--desinstaller") => {
+            install::uninstall();
+            Ok(())
+        }
+        None if !install::installed() && install::possible() => {
+            install::install();
+            Ok(())
+        }
+        None | Some("--discret" | "--relance") => {
             let quiet = first.is_some();
+            if first.as_deref() == Some("--relance") {
+                // The previous version is leaving.
+                let asked = Instant::now();
+                while system::recorder_status().is_some() && asked.elapsed() < Duration::from_secs(20) {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                std::thread::sleep(Duration::from_millis(500));
+            }
             // Started again while already there: the user wants to see it.
             if !system::alone("verrou") {
-                system::start_self(Some("--fenetre"));
+                if !quiet {
+                    system::start_self(Some("--fenetre"));
+                }
                 return Ok(());
+            }
+            if install::installed() {
+                install::forget_old_versions();
+                install::register();
             }
             let watch = Watch::new();
             let settings = system::load_settings();
@@ -402,6 +443,31 @@ pub fn run() -> Result<()> {
                 Ok(())
             }
         },
+    }
+}
+
+/// Looks for a new version from time to time, never during a game. The network
+/// is left to another process, that ends right after.
+struct Upkeep {
+    exe: PathBuf,
+    seen: Option<SystemTime>,
+    next: Instant,
+}
+
+impl Upkeep {
+    fn new() -> Self {
+        let exe = std::env::current_exe().unwrap_or_default();
+        Self { seen: Watch::stamp(&exe), exe, next: Instant::now() + Duration::from_secs(30) }
+    }
+
+    /// True once another version took the place of this one.
+    fn replaced(&mut self) -> bool {
+        if Instant::now() >= self.next {
+            self.next = Instant::now() + Duration::from_secs(4 * 3600);
+            system::start_self(Some("--maj"));
+        }
+        let now = Watch::stamp(&self.exe);
+        now.is_some() && now != self.seen
     }
 }
 
@@ -440,6 +506,9 @@ fn record(mut o: Options, mut watch: Option<Watch>) -> Result<()> {
     // A window that refused to be captured, left alone for a while.
     let mut refused: Option<(u32, Instant)> = None;
 
+    // Only the installed Replik keeps itself up to date.
+    let mut upkeep = (watch.is_some() && install::installed()).then(Upkeep::new);
+
     let mut recording: Option<Recording> = None;
     let mut shown: Option<Option<String>> = None;
     let (mut checked, mut reported) = (Instant::now(), Instant::now());
@@ -465,7 +534,9 @@ fn record(mut o: Options, mut watch: Option<Watch>) -> Result<()> {
         match CLICK.take() {
             Some(event) if event == TASKBAR.get() => shown = None,
             Some(event) => match tray::clicked(window, event) {
-                Some(tray::Choice::Open) => system::start_self(Some("--fenetre")),
+                Some(tray::Choice::Open) => {
+                    system::start_self(Some("--fenetre"));
+                }
                 Some(tray::Choice::Quit) => {
                     recording.take().into_iter().for_each(Recording::finish);
                     return Ok(());
@@ -524,7 +595,19 @@ fn record(mut o: Options, mut watch: Option<Watch>) -> Result<()> {
                 Err(e) => log!("demarrage impossible : {e}"),
             }
         }
-        let Some(r) = &recording else { continue };
+        let Some(r) = &recording else {
+            if upkeep.as_mut().is_some_and(Upkeep::replaced) {
+                log!("nouvelle version : redemarrage");
+                if system::start_self(Some("--relance")) {
+                    return Ok(());
+                }
+                // Blocked by an antivirus, for instance: this one keeps going.
+                log!("elle refuse de demarrer, retour a l'ancienne");
+                install::restore();
+                upkeep = None;
+            }
+            continue;
+        };
         if reported.elapsed() >= Duration::from_secs(10) {
             let total = r.stats.encoded.load(Relaxed);
             let (memory, own) = memory_mb();

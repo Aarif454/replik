@@ -3,7 +3,7 @@
 //! through the settings file.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -11,12 +11,13 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
-use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, SW_RESTORE, SetForegroundWindow, ShowWindow};
-use windows::core::{PCWSTR, w};
+use windows::Win32::UI::WindowsAndMessaging::{SW_RESTORE, SetForegroundWindow, ShowWindow};
 
+use crate::cloud::{self, Account, Friend};
 use crate::cut::Progress;
 use crate::editor::{Editor, Outcome};
 use crate::library::{self, Item};
+use crate::links::{self, Link, Order};
 use crate::settings::{self, App, DISCORD_SIZES, QUALITIES, Settings};
 use crate::{recode, share};
 use crate::system;
@@ -34,7 +35,7 @@ pub const ON_ACCENT: Color32 = Color32::from_rgb(0x2A, 0x0E, 0x06);
 
 pub const PLAY: &str = "\u{E768}";
 const CUT: &str = "\u{E8C6}";
-const SHARE: &str = "\u{E8C8}";
+const SHARE: &str = "\u{E72D}";
 const FOLDER: &str = "\u{E838}";
 const TRASH: &str = "\u{E74D}";
 
@@ -54,7 +55,7 @@ pub fn icons(size: f32) -> FontId {
 pub fn run() {
     if !system::alone("fenetre") {
         unsafe {
-            if let Ok(window) = FindWindowW(PCWSTR::null(), w!("Replik")) {
+            if let Some(window) = system::open_window() {
                 let _ = ShowWindow(window, SW_RESTORE);
                 let _ = SetForegroundWindow(window);
             }
@@ -146,37 +147,85 @@ enum Tab {
     Settings,
 }
 
-/// A light copy being made for Discord.
+#[derive(Clone, Copy, PartialEq)]
+enum Way {
+    Discord,
+    Link,
+}
+
+enum Shared {
+    File(PathBuf),
+    Link(Link),
+}
+
+/// A clip being prepared for someone else.
 struct Sharing {
     clip: PathBuf,
+    way: Way,
+    progress: Arc<Progress>,
+    done: Receiver<std::io::Result<Shared>>,
+}
+
+impl Sharing {
+    fn start(ctx: &Context, clip: PathBuf, way: Way, s: &Settings) -> Self {
+        let progress = Arc::new(Progress::default());
+        let (send, done) = channel();
+        let (from, shared, ctx, code) = (clip.clone(), progress.clone(), ctx.clone(), s.code.clone());
+        let limit = s.discord as u64 * 1_000_000;
+        std::thread::spawn(move || {
+            let result = match way {
+                Way::Discord => light_copy(&from, limit, &shared).map(Shared::File),
+                Way::Link => cloud::send(&from, &code, &shared).map(Shared::Link),
+            };
+            let _ = send.send(result);
+            ctx.request_repaint();
+        });
+        Self { clip, way, progress, done }
+    }
+}
+
+fn light_copy(from: &Path, limit: u64, progress: &Arc<Progress>) -> std::io::Result<PathBuf> {
+    let folder = system::data_folder().join("discord");
+    // The last copy has been pasted by now.
+    let _ = std::fs::remove_dir_all(&folder);
+    std::fs::create_dir_all(&folder)?;
+    let to = folder.join(from.file_name().unwrap_or_default());
+    share::lighten(from, &to, limit, recode::recode, recode::resound, progress).map(|_| to)
+}
+
+/// The clip of a friend on its way.
+struct Fetching {
     progress: Arc<Progress>,
     done: Receiver<std::io::Result<PathBuf>>,
 }
 
-impl Sharing {
-    fn start(ctx: &Context, clip: PathBuf, megabytes: u32) -> Self {
+impl Fetching {
+    fn start(ctx: &Context, id: String, folder: PathBuf) -> Self {
         let progress = Arc::new(Progress::default());
         let (send, done) = channel();
-        let (from, shared, ctx) = (clip.clone(), progress.clone(), ctx.clone());
+        let (shared, ctx) = (progress.clone(), ctx.clone());
         std::thread::spawn(move || {
-            let folder = system::data_folder().join("discord");
-            // The last copy has been pasted by now.
-            let _ = std::fs::remove_dir_all(&folder);
-            let to = folder.join(from.file_name().unwrap_or_default());
-            let limit = megabytes as u64 * 1_000_000;
-            let result = std::fs::create_dir_all(&folder)
-                .and_then(|_| share::lighten(&from, &to, limit, recode::recode, recode::resound, &shared));
-            let _ = send.send(result.map(|_| to));
+            let _ = send.send(cloud::fetch(&id, &folder, &shared));
             ctx.request_repaint();
         });
-        Self { clip, progress, done }
+        Self { progress, done }
     }
 }
+
+/// What the service says about the code. On error: the reason, and whether the
+/// code itself is refused.
+type Status = Result<(Account, Vec<Friend>), (String, bool)>;
 
 enum News {
     Clips(Vec<Item>),
     Picture(PathBuf, ColorImage),
     Folder(PathBuf),
+    /// Whether the code was just given, and what the service says about it.
+    Account(bool, Status),
+    /// What became of the clips to take offline, and what to say if all went well.
+    Withdrawn(Option<&'static str>, Result<(), String>),
+    /// Something to tell the user.
+    Words(String),
 }
 
 struct Window {
@@ -200,6 +249,18 @@ struct Window {
     asking: Option<bool>,
     editor: Option<Editor>,
     sharing: Option<Sharing>,
+    fetching: Option<Fetching>,
+    /// Clips to fetch next.
+    queue: Vec<String>,
+    links: Vec<Link>,
+    account: Option<Status>,
+    /// When to try again to take some clips offline.
+    retry: Instant,
+    /// Waiting for the account.
+    asked: bool,
+    /// What is being typed.
+    typed_code: String,
+    typed_name: String,
     /// The clip about to be deleted, until the user confirms.
     doomed: Option<PathBuf>,
     /// Short message at the bottom, and when it appeared.
@@ -270,6 +331,14 @@ impl Window {
             asking: None,
             editor: None,
             sharing: None,
+            fetching: None,
+            queue: Vec::new(),
+            links: cloud::links(),
+            account: None,
+            retry: Instant::now(),
+            asked: false,
+            typed_code: String::new(),
+            typed_name: String::new(),
             doomed: None,
             notice: None,
             picture,
@@ -292,33 +361,189 @@ impl Window {
                     self.pictures.insert(path, texture);
                 }
                 News::Folder(folder) => self.settings.folder = folder,
+                News::Words(words) => self.notice = Some((words, Instant::now())),
+                News::Withdrawn(words, result) => {
+                    let text = match (words, result) {
+                        // A quiet new try.
+                        (None, _) => continue,
+                        (Some(words), Ok(())) => words.to_string(),
+                        (Some(_), Err(e)) => format!("Lien pas encore retiré : {e}. Replik va réessayer"),
+                    };
+                    self.notice = Some((text, Instant::now()));
+                }
+                News::Account(new, account) => {
+                    self.asked = false;
+                    if new {
+                        let text = match &account {
+                            Ok(_) => "Partage par lien activé".into(),
+                            Err((e, _)) => {
+                                // Kept in the field, to try again.
+                                self.typed_code = std::mem::take(&mut self.settings.code);
+                                format!("Partage non activé : {e}")
+                            }
+                        };
+                        self.notice = Some((text, Instant::now()));
+                    }
+                    self.account = if self.settings.code.is_empty() { None } else { Some(account) };
+                }
             }
         }
-        if let Some(sharing) = &self.sharing {
-            ctx.request_repaint_after(Duration::from_millis(60));
-            if let Ok(result) = sharing.done.try_recv() {
-                let stopped = sharing.progress.stop.load(Relaxed);
-                self.sharing = None;
-                let copied = result.map_err(|e| e.to_string()).and_then(|file| {
-                    // A test must not touch what the user copied.
-                    if self.picture.is_some() { Ok(()) } else { system::copy_file(&file).map_err(|e| e.message()) }
-                });
-                let text = match copied {
-                    _ if stopped => "Copie annulée".into(),
-                    Ok(()) => "Copié ! Colle-le dans Discord avec Ctrl+V".into(),
-                    Err(e) => format!("Pas de copie : {e}"),
-                };
-                self.notice = Some((text, Instant::now()));
-            }
-        }
+        self.follow_sharing(ctx);
+        self.follow_fetching(ctx);
         if self.checked.elapsed() >= Duration::from_secs(1) {
             self.checked = Instant::now();
             self.status = system::recorder_status();
             if self.tab == Tab::Settings {
                 self.heard = crate::programs::heard();
             }
+            let now = cloud::now();
+            self.links.retain(|l| l.expires > now);
+            if Instant::now() >= self.retry && !self.settings.code.is_empty() {
+                self.retry = Instant::now() + Duration::from_secs(300);
+                if cloud::anything_leaving() {
+                    self.try_withdrawals(ctx, None);
+                }
+            }
+            if !self.saving() {
+                for order in system::take_orders() {
+                    self.obey(ctx, order);
+                }
+            }
         }
         ctx.request_repaint_after(Duration::from_secs(1));
+    }
+
+    fn follow_sharing(&mut self, ctx: &Context) {
+        let Some(sharing) = &self.sharing else { return };
+        ctx.request_repaint_after(Duration::from_millis(60));
+        let Ok(result) = sharing.done.try_recv() else { return };
+        let stopped = sharing.progress.stop.load(Relaxed);
+        self.sharing = None;
+        // A test must not touch what the user copied.
+        let test = self.picture.is_some();
+        let text = match result {
+            Ok(Shared::Link(link)) if stopped => {
+                // Too late to stop it: it is taken back instead.
+                self.links.push(link.clone());
+                self.withdraw(ctx, &link.clip, "Partage annulé");
+                return;
+            }
+            _ if stopped => "Partage annulé".into(),
+            Err(e) => format!("Partage impossible : {e}"),
+            Ok(Shared::File(_)) if test => "Copié ! Colle-le dans Discord avec Ctrl+V".into(),
+            Ok(Shared::File(file)) => match system::copy_file(&file) {
+                Ok(()) => "Copié ! Colle-le dans Discord avec Ctrl+V".into(),
+                Err(e) => format!("Copie impossible : {}", e.message()),
+            },
+            Ok(Shared::Link(link)) => {
+                self.copy_link(ctx, &link);
+                self.links = cloud::links();
+                self.account = None;
+                return;
+            }
+        };
+        self.notice = Some((text, Instant::now()));
+    }
+
+    /// Takes offline the copy of a clip, if there is one.
+    fn withdraw(&mut self, ctx: &Context, clip: &Path, done: &'static str) {
+        let Some(at) = self.links.iter().position(|l| l.clip == clip) else { return };
+        let link = self.links.remove(at);
+        self.account = None;
+        if let Err(e) = cloud::plan_withdrawal(&link) {
+            self.notice = Some((format!("Lien non retiré : {e}"), Instant::now()));
+            return;
+        }
+        self.try_withdrawals(ctx, Some(done));
+    }
+
+    fn try_withdrawals(&mut self, ctx: &Context, words: Option<&'static str>) {
+        self.retry = Instant::now() + Duration::from_secs(300);
+        self.ask(ctx, move |code| {
+            News::Withdrawn(words, cloud::withdraw_planned(code).map_err(|e| e.to_string()))
+        });
+    }
+
+    /// The preparation of this clip is useless from now on.
+    fn stop_sharing(&mut self, clip: &Path) {
+        if let Some(sharing) = self.sharing.as_ref().filter(|s| s.clip == clip) {
+            sharing.progress.stop.store(true, Relaxed);
+        }
+    }
+
+    fn copy_link(&mut self, ctx: &Context, link: &Link) {
+        if self.picture.is_none() {
+            ctx.copy_text(link.address());
+        }
+        let left = links::left(link.expires, cloud::now());
+        self.notice = Some((format!("Lien copié ! Il marche {left}"), Instant::now()));
+    }
+
+    fn follow_fetching(&mut self, ctx: &Context) {
+        if self.fetching.is_none()
+            && let Some(id) = self.queue.pop()
+        {
+            self.fetching = Some(Fetching::start(ctx, id, self.settings.folder.clone()));
+        }
+        let Some(fetching) = &self.fetching else { return };
+        ctx.request_repaint_after(Duration::from_millis(60));
+        let Ok(result) = fetching.done.try_recv() else { return };
+        let stopped = fetching.progress.stop.load(Relaxed);
+        self.fetching = None;
+        let text = match result {
+            _ if stopped => "Réception annulée".into(),
+            Err(e) => format!("Clip non reçu : {e}"),
+            Ok(_) => "Clip reçu, il est rangé avec les tiens".to_string(),
+        };
+        self.notice = Some((text, Instant::now()));
+        let _ = self.look.send(self.settings.folder.clone());
+    }
+
+    fn obey(&mut self, ctx: &Context, order: Order) {
+        match order {
+            Order::Clip(id) => {
+                (self.tab, self.editor) = (Tab::Clips, None);
+                self.queue.push(id);
+            }
+            Order::Invitation(code) => {
+                (self.tab, self.editor) = (Tab::Settings, None);
+                if self.settings.code == code {
+                    self.notice = Some(("Le partage est déjà activé".into(), Instant::now()));
+                } else if !self.settings.code.is_empty() {
+                    // A link in a web page must not cost the user their own code.
+                    let text = "Le partage est déjà activé avec un autre code, qui est gardé";
+                    self.notice = Some((text.into(), Instant::now()));
+                } else {
+                    self.settings.code = code;
+                    self.ask_account(ctx, true);
+                }
+            }
+        }
+    }
+
+    /// A clip is being cut: leaving the editor now would lose track of it.
+    fn saving(&self) -> bool {
+        self.editor.as_ref().is_some_and(Editor::saving)
+    }
+
+    /// Asks something to the service without freezing the window.
+    fn ask(&self, ctx: &Context, question: impl FnOnce(&str) -> News + Send + 'static) {
+        let (tell, ctx, code) = (self.tell.clone(), ctx.clone(), self.settings.code.clone());
+        std::thread::spawn(move || {
+            let _ = tell.send(question(&code));
+            ctx.request_repaint();
+        });
+    }
+
+    fn ask_account(&mut self, ctx: &Context, new: bool) {
+        self.asked = true;
+        self.ask(ctx, move |code| {
+            let account = cloud::account(code).and_then(|a| {
+                let friends = if a.admin { cloud::friends(code)? } else { Vec::new() };
+                Ok((a, friends))
+            });
+            News::Account(new, account.map_err(|e| (e.to_string(), e.kind() == std::io::ErrorKind::PermissionDenied)))
+        });
     }
 
     /// Writes the settings once the mouse lets go of the slider.
@@ -372,7 +597,7 @@ impl Window {
                     let line = Rect::from_min_max(pos2(area.left() + 10.0, area.bottom() - 2.0), pos2(area.right() - 10.0, area.bottom()));
                     ui.painter().rect_filled(line, 1.0, ACCENT);
                 }
-                if answer.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                if answer.on_hover_cursor(CursorIcon::PointingHand).clicked() && !self.saving() {
                     self.tab = tab;
                     self.editor = None;
                 }
@@ -389,12 +614,26 @@ impl Window {
                 ui.label(RichText::new(text).color(if self.status.is_none() { TEXT } else { WEAK }));
                 let (dot, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
                 ui.painter().circle_filled(dot.center(), 4.0, color);
+                if self.tab == Tab::Clips && self.editor.is_none() {
+                    ui.add_space(12.0);
+                    let help = "Copie le lien du clip d'un ami, puis clique ici";
+                    if ui.button("Coller un lien").on_hover_text(help).clicked() {
+                        match system::copied_text().as_deref().and_then(links::order) {
+                            Some(order) => self.obey(&ui.ctx().clone(), order),
+                            None => self.notice = Some(("Copie d'abord le lien d'un clip Replik".into(), Instant::now())),
+                        }
+                    }
+                }
             });
         });
     }
 
     fn clips(&mut self, ui: &mut Ui) {
+        let pasted = ui.input(|i| i.events.iter().find_map(|e| if let Event::Paste(t) = e { Some(t.clone()) } else { None }));
         let Some(clips) = &self.clips else { return };
+        if let Some(Order::Clip(id)) = pasted.as_deref().and_then(links::order) {
+            self.queue.push(id);
+        }
         if clips.is_empty() {
             let key = system::key_name(self.settings.key);
             ui.vertical_centered(|ui| {
@@ -419,10 +658,14 @@ impl Window {
             for row in clips[..clips.len().min(self.limit)].chunks(columns as usize) {
                 ui.horizontal_top(|ui| {
                     for clip in row {
-                        let doomed = self.doomed.as_ref() == Some(&clip.path);
                         let sharing = self.sharing.as_ref().filter(|s| s.clip == clip.path);
-                        let sharing = sharing.map(|s| s.progress.done.load(Relaxed));
-                        let asked = show_clip(ui, clip, self.pictures.get(&clip.path), card, today, doomed, sharing);
+                        let state = State {
+                            doomed: self.doomed.as_ref() == Some(&clip.path),
+                            sharing: sharing.map(|s| (s.way, s.progress.done.load(Relaxed))),
+                            link: self.links.iter().find(|l| l.clip == clip.path),
+                            discord: self.settings.discord,
+                        };
+                        let asked = show_clip(ui, clip, self.pictures.get(&clip.path), card, today, &state);
                         if let Some(asked) = asked {
                             answer = Some((asked, clip.path.clone()));
                         }
@@ -446,11 +689,20 @@ impl Window {
                     None => {}
                 }
             }
-            Some((Answer::Share, path)) => {
+            Some((Answer::CopyLink, path)) => {
+                if let Some(link) = self.links.iter().find(|l| l.clip == path).cloned() {
+                    self.copy_link(ui.ctx(), &link);
+                }
+            }
+            Some((Answer::Withdraw, path)) => self.withdraw(ui.ctx(), &path, "Lien retiré, le clip n'est plus en ligne"),
+            Some((Answer::Share(Way::Link), _)) if self.settings.code.is_empty() => {
+                self.notice = Some(("Il te faut une invitation pour créer des liens : voir Réglages, Partage".into(), Instant::now()));
+            }
+            Some((Answer::Share(way), path)) => {
                 if self.sharing.is_some() {
                     self.notice = Some(("Un autre clip est déjà en préparation".into(), Instant::now()));
                 } else {
-                    self.sharing = Some(Sharing::start(ui.ctx(), path, self.settings.discord));
+                    self.sharing = Some(Sharing::start(ui.ctx(), path, way, &self.settings));
                 }
             }
             Some((Answer::StopSharing, _)) => {
@@ -463,6 +715,8 @@ impl Window {
                 let text = match std::fs::remove_file(&path) {
                     Ok(()) => {
                         self.clips.as_mut().unwrap().retain(|c| c.path != path);
+                        self.stop_sharing(&path);
+                        self.withdraw(ui.ctx(), &path, "Clip supprimé, et son lien retiré");
                         "Clip supprimé"
                     }
                     Err(_) => "Ce clip n'a pas pu être supprimé. Il est peut-être ouvert ailleurs.",
@@ -474,9 +728,14 @@ impl Window {
     }
 
     fn options(&mut self, ui: &mut Ui) {
+        if self.account.is_none() && !self.settings.code.is_empty() && !self.asked {
+            self.asked = true;
+            self.ask_account(ui.ctx(), false);
+        }
         ScrollArea::vertical().auto_shrink(false).content_margin(Margin::symmetric(24, 20)).show(ui, |ui| {
             let width = ui.available_width().min(700.0);
             ui.vertical_centered(|ui| ui.allocate_ui_with_layout(vec2(width, 0.0), Layout::top_down(Align::Min), |ui| {
+                let mut wish = None;
                 let s = &mut self.settings;
                 section(ui, "Clip", |ui| {
                     let help = format!("Environ {} Mo par clip", s.clip_megabytes());
@@ -588,6 +847,7 @@ impl Window {
                             s.discord = DISCORD_SIZES[i];
                         }
                     });
+                    wish = sharing_rows(ui, s, &self.account, &mut self.typed_code, &mut self.typed_name);
                 });
                 section(ui, "Replik", |ui| {
                     row(ui, "Son de confirmation", "Quand le clip est prêt", |ui| {
@@ -595,11 +855,53 @@ impl Window {
                     });
                     row(ui, "Démarrer avec Windows", "Sans ouvrir cette fenêtre", |ui| {
                         if toggle(ui, &mut self.autostart, "Démarrer avec Windows") {
-                            system::start_with_windows(self.autostart);
+                            system::start_with_windows(std::env::current_exe().ok().filter(|_| self.autostart));
                             self.autostart = system::starts_with_windows();
                         }
                     });
+                    let version = concat!("Version ", env!("CARGO_PKG_VERSION"));
+                    row(ui, version, "Les mises à jour s'installent toutes seules, jamais pendant un jeu", |_| {});
                 });
+                let ctx = ui.ctx().clone();
+                match wish {
+                    Some(Wish::Join(code)) => {
+                        self.typed_code.clear();
+                        match links::order(&code).or_else(|| links::order(&format!("replik://invitation/{}", code.trim()))) {
+                            Some(order) => self.obey(&ctx, order),
+                            None => self.notice = Some(("Ce code n'est pas complet".into(), Instant::now())),
+                        }
+                    }
+                    Some(Wish::Leave) => {
+                        self.settings.code.clear();
+                        self.account = None;
+                    }
+                    Some(Wish::Invite(name)) => {
+                        self.typed_name.clear();
+                        self.account = None;
+                        let (test, copy) = (self.picture.is_some(), ctx.clone());
+                        self.ask(&ctx, move |code| {
+                            News::Words(match cloud::invite(code, &name) {
+                                Ok(address) => {
+                                    if !test {
+                                        copy.copy_text(address);
+                                    }
+                                    format!("Invitation copiée ! Envoie-la à {name}")
+                                }
+                                Err(e) => format!("Pas d'invitation : {e}"),
+                            })
+                        });
+                    }
+                    Some(Wish::Forget(friend)) => {
+                        self.account = None;
+                        self.ask(&ctx, move |code| {
+                            News::Words(match cloud::forget_friend(code, &friend.id) {
+                                Ok(()) => format!("{} ne peut plus créer de liens", friend.name),
+                                Err(e) => format!("Accès non retiré : {e}"),
+                            })
+                        });
+                    }
+                    None => {}
+                }
             }));
         });
     }
@@ -633,9 +935,14 @@ impl eframe::App for Window {
         CentralPanel::no_frame().frame(Frame::new().fill(BACK)).show(ui, |ui| match self.tab {
             Tab::Clips if self.editor.is_some() => {
                 if let Some(outcome) = self.editor.as_mut().unwrap().show(ui) {
-                    self.editor = None;
+                    let editor = self.editor.take().unwrap();
                     if let Outcome::Done(text) = outcome {
                         self.notice = Some((text, Instant::now()));
+                        if editor.replaced {
+                            self.stop_sharing(editor.path());
+                            // Online, it still shows what was just cut out.
+                            self.withdraw(ui.ctx(), editor.path(), "Clip remplacé, et l'ancien lien retiré");
+                        }
                     }
                 }
             }
@@ -647,9 +954,26 @@ impl eframe::App for Window {
                 self.notice = None;
             } else {
                 Area::new(Id::unique("message")).anchor(Align2::CENTER_BOTTOM, vec2(0.0, -24.0)).show(&ctx, |ui| {
-                    Frame::new().fill(RAISED).corner_radius(8).inner_margin(Margin::symmetric(18, 11)).show(ui, |ui| ui.label(text));
+                    Frame::new().fill(RAISED).corner_radius(8).inner_margin(Margin::symmetric(18, 11)).show(ui, |ui| ui.add(Label::new(text).extend()));
                 });
             }
+        }
+        if let Some(fetching) = &self.fetching {
+            Area::new(Id::unique("reception")).anchor(Align2::RIGHT_BOTTOM, vec2(-24.0, -24.0)).show(&ctx, |ui| {
+                Frame::new().fill(RAISED).corner_radius(10).inner_margin(Margin::symmetric(18, 14)).show(ui, |ui| {
+                    ui.set_width(230.0);
+                    ui.label(RichText::new("Réception d'un clip").font(semibold(14.5)));
+                    let (bar, _) = ui.allocate_exact_size(vec2(230.0, 6.0), Sense::hover());
+                    ui.painter().rect_filled(bar, 3.0, CARD);
+                    let part = fetching.progress.done.load(Relaxed) as f32 / 1000.0;
+                    let done = Rect::from_min_size(bar.min, vec2(230.0 * part.clamp(0.02, 1.0), 6.0));
+                    ui.painter().rect_filled(done, 3.0, ACCENT);
+                    ui.add_space(4.0);
+                    if ui.add(Button::new("Annuler").fill(CARD)).clicked() {
+                        fetching.progress.stop.store(true, Relaxed);
+                    }
+                });
+            });
         }
         self.save(&ctx);
         self.photograph(&ctx);
@@ -658,11 +982,21 @@ impl eframe::App for Window {
 
 enum Answer {
     Cut,
-    Share,
+    Share(Way),
+    CopyLink,
+    Withdraw,
     StopSharing,
     Ask,
     Keep,
     Delete,
+}
+
+struct State<'a> {
+    doomed: bool,
+    /// Out of 1000.
+    sharing: Option<(Way, u32)>,
+    link: Option<&'a Link>,
+    discord: u32,
 }
 
 /// One clip, and what the user wants to do about deleting it.
@@ -672,8 +1006,7 @@ fn show_clip(
     picture: Option<&TextureHandle>,
     width: f32,
     today: [i64; 3],
-    doomed: bool,
-    sharing: Option<u32>,
+    state: &State,
 ) -> Option<Answer> {
     let height = (width * 9.0 / 16.0).round();
     let (area, _) = ui.allocate_exact_size(vec2(width, height + 54.0), Sense::hover());
@@ -689,7 +1022,7 @@ fn show_clip(
         let uv = Rect::from_center_size(pos2(0.5, 0.5), image.size() / shown);
         painter.add(epaint::RectShape::filled(image, 9.0, Color32::WHITE).with_texture(picture.id(), uv));
     }
-    if !doomed && sharing.is_none() && (answer.hovered() || answer.has_focus()) {
+    if !state.doomed && state.sharing.is_none() && (answer.hovered() || answer.has_focus()) {
         painter.rect_filled(image, 9.0, Color32::from_black_alpha(90));
         painter.circle_filled(image.center(), 25.0, ACCENT);
         painter.text(image.center() + vec2(1.0, 0.0), Align2::CENTER_CENTER, PLAY, icons(20.0), ON_ACCENT);
@@ -703,11 +1036,13 @@ fn show_clip(
     if let Some(seconds) = clip.seconds {
         badge(format!("{}:{:02}", seconds / 60, seconds % 60), Align2::RIGHT_BOTTOM);
     }
-    if clip.cut {
-        badge("Coupé".into(), Align2::LEFT_BOTTOM);
+    let about = [(clip.received, "Reçu"), (clip.cut, "Coupé"), (state.link.is_some(), "En ligne")];
+    let about: Vec<_> = about.iter().filter(|a| a.0).map(|a| a.1).collect();
+    if !about.is_empty() {
+        badge(about.join(" · "), Align2::LEFT_BOTTOM);
     }
     let mut wanted = None;
-    if doomed {
+    if state.doomed {
         painter.rect_filled(image, 9.0, Color32::from_black_alpha(215));
         let question = image.center() - vec2(0.0, 24.0);
         painter.text(question, Align2::CENTER_CENTER, "Supprimer définitivement ?", semibold(14.5), TEXT);
@@ -719,9 +1054,10 @@ fn show_clip(
         if ui.place(place(55.0), Button::new(delete).fill(DANGER)).clicked() {
             wanted = Some(Answer::Delete);
         }
-    } else if let Some(done) = sharing {
+    } else if let Some((way, done)) = state.sharing {
         painter.rect_filled(image, 9.0, Color32::from_black_alpha(215));
-        painter.text(image.center() - vec2(0.0, 34.0), Align2::CENTER_CENTER, "Préparation pour Discord", semibold(14.5), TEXT);
+        let title = if way == Way::Discord { "Préparation pour Discord" } else { "Mise en ligne" };
+        painter.text(image.center() - vec2(0.0, 34.0), Align2::CENTER_CENTER, title, semibold(14.5), TEXT);
         let bar = Rect::from_center_size(image.center() - vec2(0.0, 8.0), vec2(width * 0.7, 6.0));
         painter.rect_filled(bar, 3.0, RAISED);
         let part = bar.width() * (done as f32 / 1000.0).clamp(0.02, 1.0);
@@ -754,21 +1090,107 @@ fn show_clip(
             ui.painter().rect_filled(place, 7.0, RAISED);
         }
         ui.painter().text(place.center(), Align2::CENTER_CENTER, icon, icons(15.0), if bright { TEXT } else { WEAK });
-        answer.on_hover_text(name).clicked()
+        answer.on_hover_text(name)
     };
-    if action(SHARE, 106.0, "Copier pour Discord") {
-        wanted = Some(Answer::Share);
-    }
-    if action(CUT, 76.0, "Couper") {
+    let share = action(SHARE, 106.0, "Partager");
+    Popup::menu(&share).show(|ui| {
+        ui.set_min_width(230.0);
+        let mut choice = |ui: &mut Ui, name: &str, help: &str, answer: Answer| {
+            let mut text = epaint::text::LayoutJob::default();
+            let plain = |font, color| TextFormat { font_id: font, color, ..Default::default() };
+            text.append(name, 0.0, plain(FontId::proportional(14.5), TEXT));
+            text.append(&format!("\n{help}"), 0.0, plain(FontId::proportional(12.5), WEAK));
+            if ui.add(Button::new(text).fill(CARD).min_size(vec2(230.0, 0.0))).clicked() {
+                wanted = Some(answer);
+                ui.close();
+            }
+        };
+        choice(ui, "Copier pour Discord", &format!("Une vidéo de moins de {} Mo", state.discord), Answer::Share(Way::Discord));
+        match state.link {
+            None => choice(ui, "Créer un lien", "Pleine qualité, valable 5 jours", Answer::Share(Way::Link)),
+            Some(link) => {
+                choice(ui, "Copier le lien", &format!("Valable {}", links::left(link.expires, cloud::now())), Answer::CopyLink);
+                choice(ui, "Retirer le lien", "Le clip reste sur ton PC", Answer::Withdraw);
+            }
+        }
+    });
+    if action(CUT, 76.0, "Couper").clicked() {
         wanted = Some(Answer::Cut);
     }
-    if action(FOLDER, 46.0, "Voir dans le dossier") {
+    if action(FOLDER, 46.0, "Voir dans le dossier").clicked() {
         system::show_in_folder(&clip.path);
     }
-    if action(TRASH, 16.0, "Supprimer") {
+    if action(TRASH, 16.0, "Supprimer").clicked() {
         wanted = Some(Answer::Ask);
     }
     wanted
+}
+
+enum Wish {
+    Join(String),
+    Leave,
+    Invite(String),
+    Forget(Friend),
+}
+
+fn field(ui: &mut Ui, text: &mut String, hint: &str, width: f32) -> bool {
+    let edit = TextEdit::singleline(text).hint_text(RichText::new(hint).color(WEAK)).desired_width(width).margin(Margin::symmetric(10, 8));
+    ui.add(edit).lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))
+}
+
+/// Everything about links, in the settings.
+fn sharing_rows(
+    ui: &mut Ui,
+    s: &Settings,
+    account: &Option<Status>,
+    code: &mut String,
+    name: &mut String,
+) -> Option<Wish> {
+    let mut wish = None;
+    if s.code.is_empty() {
+        row(ui, "Liens de partage", "Demande une invitation à celui qui t'a passé Replik", |ui| {
+            let ready = !code.trim().is_empty();
+            let clicked = ui.add_enabled(ready, Button::new("Activer")).clicked();
+            if (field(ui, code, "Code ou lien d'invitation", 190.0) || clicked) && ready {
+                wish = Some(Wish::Join(code.clone()));
+            }
+        });
+        return wish;
+    }
+    let help = match account {
+        None => "Vérification…".to_string(),
+        Some(Err((e, _))) => format!("Problème : {e}"),
+        Some(Ok((a, _))) => {
+            let who = if a.admin { String::new() } else { format!(" pour {}", a.name) };
+            let used = format!("{:.1}", a.used as f64 / 1e9).replace('.', ",");
+            format!("Activé{who} · {used} Go utilisés sur {:.0}, tous ensemble", a.limit as f64 / 1e9)
+        }
+    };
+    let admin = matches!(account, Some(Ok((a, _))) if a.admin);
+    row(ui, "Liens de partage", &help, |ui| {
+        // Not for the one who runs the service, nor when nobody knows who it is.
+        let refused = matches!(account, Some(Err((_, true))));
+        if (refused || matches!(account, Some(Ok((a, _))) if !a.admin)) && ui.button("Désactiver").clicked() {
+            wish = Some(Wish::Leave);
+        }
+    });
+    if let Some(Ok((_, friends))) = account.as_ref().filter(|_| admin) {
+        row(ui, "Inviter quelqu'un", "Copie un lien qui installe Replik et active le partage", |ui| {
+            let ready = !name.trim().is_empty();
+            let clicked = ui.add_enabled(ready, Button::new("Inviter")).clicked();
+            if (field(ui, name, "Son prénom", 190.0) || clicked) && ready {
+                wish = Some(Wish::Invite(name.trim().to_string()));
+            }
+        });
+        for friend in friends {
+            row(ui, &friend.name, "Peut créer des liens", |ui| {
+                if ui.button("Retirer").on_hover_text("Ses liens déjà créés marchent jusqu'à leur fin").clicked() {
+                    wish = Some(Wish::Forget(friend.clone()));
+                }
+            });
+        }
+    }
+    wish
 }
 
 fn section(ui: &mut Ui, title: &str, content: impl FnOnce(&mut Ui)) {

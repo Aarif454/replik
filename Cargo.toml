@@ -1,12 +1,15 @@
 [package]
 name = "replik"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Enregistreur de clips de jeu, léger et sans réseau social"
 publish = false
 
+[dependencies]
+serde_json = "1.0.157"
+
 [target.'cfg(windows)'.dependencies]
-eframe = { version = "0.38.1", default-features = false, features = ["default_fonts", "glow"] }
+eframe = { version = "0.38.1", default-features = false, features = ["default_fonts", "glow", "clipboard"] }
 windows-core = "0.101.0"
 windows-time = "0.101.0"
 
@@ -22,11 +25,14 @@ features = [
     "Win32_Graphics_Direct3D11",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
+    "Win32_Graphics_Imaging",
     "Win32_Media_Audio",
     "Win32_Media_KernelStreaming",
     "Win32_Media_MediaFoundation",
     "Win32_Media_Multimedia",
+    "Win32_Networking_WinHttp",
     "Win32_Security",
+    "Win32_Security_Cryptography",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_DataExchange",
     "Win32_System_Diagnostics_ToolHelp",

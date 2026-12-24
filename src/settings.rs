@@ -39,6 +39,8 @@ pub struct Settings {
     pub fps: u32,
     /// Largest file that Discord accepts from this user, in megabytes.
     pub discord: u32,
+    /// Invitation code, which allows to share by link.
+    pub code: String,
     /// Plays a sound once the clip is saved.
     pub chime: bool,
 }
@@ -57,6 +59,7 @@ impl Settings {
             megabits: 10,
             fps: 60,
             discord: DISCORD_SIZES[0],
+            code: String::new(),
             chime: true,
         }
     }
@@ -91,6 +94,7 @@ impl Settings {
                 "debit" => number(&mut s.megabits, 1, 100),
                 "images_par_seconde" => number(&mut s.fps, 10, 240),
                 "taille_discord" => number(&mut s.discord, 5, 1000),
+                "code_de_partage" if value.bytes().all(|b| b.is_ascii_alphanumeric()) => s.code = value.into(),
                 "son_de_confirmation" => s.chime = value == "oui",
                 _ => {}
             }
@@ -107,7 +111,7 @@ impl Settings {
             .collect();
         format!(
             "duree = {}\ntouche = {}\ndossier = {}\nvolume_jeu = {}\nmicro = {}\nvolume_micro = {}\n\
-             hauteur = {}\ndebit = {}\nimages_par_seconde = {}\ntaille_discord = {}\nson_de_confirmation = {}\n{apps}",
+             hauteur = {}\ndebit = {}\nimages_par_seconde = {}\ntaille_discord = {}\ncode_de_partage = {}\nson_de_confirmation = {}\n{apps}",
             self.seconds,
             self.key,
             self.folder.display(),
@@ -118,6 +122,7 @@ impl Settings {
             self.megabits,
             self.fps,
             self.discord,
+            self.code,
             yes(self.chime),
         )
     }
@@ -138,7 +143,7 @@ impl Settings {
 
     /// Whether going from `self` to `other` needs a new recording.
     pub fn records_like(&self, other: &Self) -> bool {
-        let kept = |s: &Self| Self { key: 0, folder: PathBuf::new(), discord: 0, chime: false, ..s.clone() };
+        let kept = |s: &Self| Self { key: 0, folder: PathBuf::new(), discord: 0, code: String::new(), chime: false, ..s.clone() };
         kept(self) == kept(other)
     }
 
@@ -177,6 +182,7 @@ mod tests {
             folder: "D:\\Mes clips = été".into(),
             mic: false,
             chime: false,
+            code: "AbC123".into(),
             apps: vec![
                 App { name: DISCORD.into(), on: false, volume: 80 },
                 App { name: "Ma Musique 2".into(), on: true, volume: 30 },

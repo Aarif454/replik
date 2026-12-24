@@ -1,0 +1,11 @@
+{
+  "name": "replik-serveur",
+  "private": true,
+  "type": "module",
+  "devDependencies": {
+    "wrangler": "^4.177.0"
+  },
+  "scripts": {
+    "test": "node test.mjs"
+  }
+}

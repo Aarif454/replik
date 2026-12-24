@@ -44,6 +44,9 @@ pub fn plan(seconds: f64, height: u32, fps: u32, limit: u64) -> Option<Plan> {
     Some(Plan { height: chosen.0, fps: chosen.1, video: video.min(50e6) as u32, sound })
 }
 
+/// For a copy that only loses its separate sounds.
+pub const NO_LIMIT: u64 = 1 << 50;
+
 /// Which pictures to keep for a lower rate.
 fn thin(times: &[f64], fps: u32) -> Vec<bool> {
     let step = 1.0 / fps as f64;
@@ -123,7 +126,7 @@ pub fn lighten(from: &Path, to: &Path, limit: u64, recode: Recode, resound: Reso
     let mut source = File::open(from)?;
     let tracks = cut::read(&mut source)?;
     let (video, sound) = (&tracks[0], tracks.get(1));
-    let room = limit * 98 / 100;
+    let room = limit / 100 * 98;
     let weight = |s: &Stored| s.track.samples.iter().map(|s| s.size as u64 + 16).sum::<u64>();
     if weight(video) + sound.map_or(0, weight) < room {
         let kept: Vec<_> = tracks.iter().take(2).cloned().collect();

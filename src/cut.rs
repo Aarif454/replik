@@ -325,6 +325,15 @@ pub fn length(path: &Path) -> io::Result<f64> {
     Ok(tracks[0].times().last().copied().unwrap_or(0.0))
 }
 
+/// Width, height and seconds of a clip.
+pub fn about(path: &Path) -> io::Result<(u16, u16, f64)> {
+    let tracks = read(&mut File::open(path)?)?;
+    match tracks[0].track.codec {
+        Codec::H264 { width, height, .. } => Ok((width, height, tracks[0].times().last().copied().unwrap_or(0.0))),
+        _ => Err(io::ErrorKind::InvalidData.into()),
+    }
+}
+
 /// Writes in `to` what `from` shows between two moments, in seconds. False when
 /// it could only start a little before.
 pub fn cut(from: &Path, to: &Path, start: f64, end: f64, recode: Recode) -> io::Result<bool> {

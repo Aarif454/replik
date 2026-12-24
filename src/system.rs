@@ -4,10 +4,11 @@ use std::path::{Path, PathBuf};
 
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::DataExchange::*;
 use windows::Win32::System::Memory::*;
-use windows::Win32::System::Ole::CF_HDROP;
+use windows::Win32::System::Ole::{CF_HDROP, CF_UNICODETEXT};
 use windows::Win32::System::Registry::*;
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::CreateMutexW;
@@ -53,10 +54,49 @@ pub fn alone(what: &str) -> bool {
     unsafe { CreateMutexW(None, false, &instance(what)).is_ok() && GetLastError() != ERROR_ALREADY_EXISTS }
 }
 
-pub fn start_self(argument: Option<&str>) {
-    if let Ok(exe) = std::env::current_exe() {
-        let _ = std::process::Command::new(exe).args(argument).spawn();
+fn orders_path() -> PathBuf {
+    data_folder().join("ordres.txt")
+}
+
+/// For the window, which may already be open: it looks here every second.
+pub fn leave_order(address: &str) {
+    use std::io::Write;
+    let _ = std::fs::create_dir_all(data_folder());
+    let file = std::fs::OpenOptions::new().create(true).append(true).open(orders_path());
+    let _ = file.and_then(|mut f| writeln!(f, "{}", address.trim()));
+}
+
+pub fn take_orders() -> Vec<crate::links::Order> {
+    // Moved first: an order that arrives meanwhile starts a new file.
+    let mine = orders_path().with_extension("part");
+    if std::fs::rename(orders_path(), &mine).is_err() {
+        return Vec::new();
     }
+    let text = std::fs::read_to_string(&mine).unwrap_or_default();
+    let _ = std::fs::remove_file(&mine);
+    text.lines().filter_map(crate::links::order).take(10).collect()
+}
+
+pub fn start_self(argument: Option<&str>) -> bool {
+    std::env::current_exe().and_then(|exe| std::process::Command::new(exe).args(argument).spawn()).is_ok()
+}
+
+/// The window of Replik, which is another process. Its title alone is not
+/// enough: a folder of the explorer may have the same.
+pub fn open_window() -> Option<HWND> {
+    let programs = crate::programs::running();
+    let mut after = None;
+    unsafe {
+        while let Ok(window) = FindWindowExW(None, after, PCWSTR::null(), w!("Replik")) {
+            let mut pid = 0;
+            GetWindowThreadProcessId(window, Some(&mut pid));
+            if programs.iter().any(|p| p.pid == pid && p.name.eq_ignore_ascii_case("replik")) {
+                return Some(window);
+            }
+            after = Some(window);
+        }
+    }
+    None
 }
 
 /// Title of the recorder's hidden window, which tells what it is doing.
@@ -104,11 +144,12 @@ pub fn starts_with_windows() -> bool {
     unsafe { RegGetValueW(HKEY_CURRENT_USER, RUN, w!("Replik"), RRF_RT_REG_SZ, None, None, None).is_ok() }
 }
 
-pub fn start_with_windows(wanted: bool) {
+/// Starts `exe` with Windows, or nothing.
+pub fn start_with_windows(exe: Option<PathBuf>) {
     unsafe {
-        if !wanted {
+        if exe.is_none() {
             let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN, w!("Replik"));
-        } else if let Ok(exe) = std::env::current_exe() {
+        } else if let Some(exe) = exe {
             let line = HSTRING::from(format!("\"{}\" --discret", exe.display()));
             let bytes = (line.len() as u32 + 1) * 2;
             let _ = RegSetKeyValueW(HKEY_CURRENT_USER, RUN, w!("Replik"), REG_SZ.0, Some(line.as_ptr() as _), bytes);
@@ -126,6 +167,63 @@ pub fn open(path: &Path) {
 pub fn show_in_folder(path: &Path) {
     use std::os::windows::process::CommandExt;
     let _ = std::process::Command::new("explorer").raw_arg(format!("/select,\"{}\"", path.display())).spawn();
+}
+
+/// The text that the user copied last.
+pub fn copied_text() -> Option<String> {
+    unsafe {
+        OpenClipboard(None).ok()?;
+        let read = || {
+            let memory = GetClipboardData(CF_UNICODETEXT.0 as u32).ok()?;
+            let memory = HGLOBAL(memory.0);
+            let start = GlobalLock(memory) as *const u16;
+            if start.is_null() {
+                return None;
+            }
+            let most = GlobalSize(memory) / 2;
+            let text = std::slice::from_raw_parts(start, most);
+            let length = text.iter().position(|c| *c == 0).unwrap_or(most);
+            let text = String::from_utf16_lossy(&text[..length]);
+            let _ = GlobalUnlock(memory);
+            Some(text)
+        };
+        let text = read();
+        let _ = CloseClipboard();
+        text
+    }
+}
+
+/// The picture of a video, ready for a web page.
+pub fn jpeg(path: &Path, width: i32, height: i32) -> Result<Vec<u8>> {
+    let (w, h, pixels) = thumbnail(path, width, height)?;
+    let rgb: Vec<u8> = pixels.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0]]).collect();
+    unsafe {
+        let factory: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+        let stream = SHCreateMemStream(None).ok_or(E_OUTOFMEMORY)?;
+        let encoder = factory.CreateEncoder(&GUID_ContainerFormatJpeg, std::ptr::null())?;
+        encoder.Initialize(&stream, WICBitmapEncoderNoCache)?;
+        let mut frame = None;
+        encoder.CreateNewFrame(&mut frame, std::ptr::null_mut())?;
+        let frame = frame.ok_or(E_FAIL)?;
+        frame.Initialize(None)?;
+        frame.SetSize(w as u32, h as u32)?;
+        let mut format = GUID_WICPixelFormat24bppBGR;
+        frame.SetPixelFormat(&mut format)?;
+        frame.WritePixels(h as u32, w as u32 * 3, &rgb)?;
+        frame.Commit()?;
+        encoder.Commit()?;
+        stream.Seek(0, STREAM_SEEK_SET, None)?;
+        let mut out = Vec::new();
+        let mut piece = [0u8; 16384];
+        loop {
+            let mut read = 0;
+            stream.Read(piece.as_mut_ptr() as _, piece.len() as u32, Some(&mut read)).ok()?;
+            if read == 0 {
+                return Ok(out);
+            }
+            out.extend_from_slice(&piece[..read as usize]);
+        }
+    }
 }
 
 /// Same as "Copy" in the explorer: the file can then be pasted anywhere.
