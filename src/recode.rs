@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use windows::Graphics::SizeInt32;
-use windows::Win32::Foundation::HMODULE;
+use windows::Win32::Foundation::{HMODULE, RECT};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -104,7 +104,8 @@ unsafe fn run(path: &Path, piece: &Piece) -> Result<Redone> {
         };
         let settings = Settings { width: piece.size.0, height: piece.size.1, fps: piece.fps, bitrate: piece.bitrate };
         let from = SizeInt32 { Width: piece.width as i32, Height: piece.height as i32 };
-        let mut converter = if same { None } else { Some(Converter::new(&device, &context, from, &settings, true)?) };
+        let all = RECT { left: 0, top: 0, right: from.Width, bottom: from.Height };
+        let mut converter = if same { None } else { Some(Converter::new(&device, &context, from, all, &settings, true)?) };
         let encoder = Encoder::new(&device, luid, settings, Box::new(sink))?;
 
         let step = 10_000_000 / piece.fps as i64;

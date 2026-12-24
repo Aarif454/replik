@@ -14,6 +14,7 @@ Découpe d'un clip avec aperçu, copie légère pour Discord, liens de partage v
 
 ## Comment ça marche
 
+- `game.rs`, `games.rs` : quel jeu est devant, plein écran ou fenêtré, et son vrai nom. D'après la liste de jeux de Windows, les dossiers des boutiques et les choix de l'utilisateur, sans toucher au jeu.
 - `video.rs` : capture de la fenêtre du jeu par Windows (Windows Graphics Capture). Rien n'est injecté dans le jeu.
 - `encoder.rs` : compression H.264 par la carte graphique (AMD, NVIDIA ou Intel), sans repasser par la RAM.
 - `audio.rs`, `timeline.rs` et `programs.rs` : le jeu, le micro et les applications choisies (Discord…), chacun sur sa piste, plus une piste qui mélange tout. Le son reste brut sur le disque et n'est compressé qu'au moment du clip : le compresseur de Windows prend 11 Mo par piste.
@@ -38,7 +39,7 @@ outils/essai.sh                                # capture une fenêtre de test
 `replik.exe` démarre l'enregistreur et ouvre la fenêtre. Touche **Inser** pour enregistrer un clip.
 `replik.exe --aide` liste les options d'essai, qui ignorent les réglages.
 Pour essayer sans toucher à ses réglages : variable `REPLIK_DONNEES` (autre dossier de données),
-`REPLIK_TITRE` (suivre une fenêtre par son titre), `REPLIK_IMAGE` (dessiner la fenêtre dans un fichier `.ppm`,
+`REPLIK_TITRE` (faire comme si la fenêtre qui porte ce titre était devant), `REPLIK_IMAGE` (dessiner la fenêtre dans un fichier `.ppm`,
 onglet réglages si le nom contient « reglages ») et `REPLIK_TAILLE` (`980x680`).
 `outils/mesure.ps1` compare les FPS d'un jeu sans enregistreur, avec Medal et avec Replik.
 Le journal est dans `%LOCALAPPDATA%\Replik\replik.log`.

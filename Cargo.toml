@@ -1,6 +1,6 @@
 [package]
 name = "replik"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "Enregistreur de clips de jeu, léger et sans réseau social"
 publish = false
@@ -23,6 +23,7 @@ features = [
     "Win32_Foundation",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dwm",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Imaging",
@@ -44,6 +45,7 @@ features = [
     "Win32_System_Registry",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
+    "Win32_System_Time",
     "Win32_System_Variant",
     "Win32_System_WinRT_Direct3D11",
     "Win32_System_WinRT_Graphics_Capture",

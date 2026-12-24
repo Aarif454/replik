@@ -4,6 +4,7 @@
 use std::mem::ManuallyDrop;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::time::{Duration, Instant};
 
 use windows::Foundation::TypedEventHandler;
 use windows::Graphics::Capture::*;
@@ -34,6 +35,8 @@ pub struct Stats {
     pub dropped: AtomicU64,
     /// Longest gap between two captured frames, in 100 ns units.
     pub worst_gap: AtomicU64,
+    /// The capture ended because the window took another size for good.
+    pub resized: AtomicBool,
 }
 
 /// Scales the captured picture and converts it to the encoder's format.
@@ -47,11 +50,13 @@ pub struct Converter {
 }
 
 impl Converter {
+    /// `area`: the part of the source to keep.
     /// `video`: the source is already in the format of videos, and not of screens.
     pub unsafe fn new(
         device: &ID3D11Device,
         context: &ID3D11DeviceContext,
         from: SizeInt32,
+        area: RECT,
         to: &Settings,
         video: bool,
     ) -> Result<Self> {
@@ -80,10 +85,11 @@ impl Converter {
             context.VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
 
             // Keep the picture's shape, with black bars if the window is not 16:9.
-            let scale = (to.width as f64 / from.Width as f64).min(to.height as f64 / from.Height as f64);
-            let (w, h) = ((from.Width as f64 * scale).round() as i32, (from.Height as f64 * scale).round() as i32);
+            let (width, height) = ((area.right - area.left) as f64, (area.bottom - area.top) as f64);
+            let scale = (to.width as f64 / width).min(to.height as f64 / height);
+            let (w, h) = ((width * scale).round() as i32, (height * scale).round() as i32);
             let (x, y) = ((to.width as i32 - w) / 2, (to.height as i32 - h) / 2);
-            context.VideoProcessorSetStreamSourceRect(&processor, 0, true, Some(&RECT { left: 0, top: 0, right: from.Width, bottom: from.Height }));
+            context.VideoProcessorSetStreamSourceRect(&processor, 0, true, Some(&area));
             context.VideoProcessorSetStreamDestRect(&processor, 0, true, Some(&RECT { left: x, top: y, right: x + w, bottom: y + h }));
 
             let texture = D3D11_TEXTURE2D_DESC {
@@ -142,9 +148,24 @@ pub struct Config {
     pub bitrate: u32,
 }
 
-fn output_size(from: SizeInt32, height: u32) -> (u32, u32) {
-    let height = height.min(from.Height as u32) & !1;
-    ((from.Width as f64 * height as f64 / from.Height as f64 / 2.0).round() as u32 * 2, height)
+fn output_size(area: RECT, height: u32) -> (u32, u32) {
+    let from = ((area.right - area.left) as f64, (area.bottom - area.top) as f64);
+    let height = height.min(from.1 as u32) & !1;
+    ((from.0 * height as f64 / from.1 / 2.0).round() as u32 * 2, height)
+}
+
+/// The game in the captured picture, or all of it when Windows does not say.
+fn area_of(window: HWND, size: SizeInt32) -> RECT {
+    let whole = RECT { left: 0, top: 0, right: size.Width, bottom: size.Height };
+    crate::game::picture_area(window, size.Width, size.Height).unwrap_or(whole)
+}
+
+/// Whether a clip of size `now` would be a poor match for a window that asks
+/// for `ideal`: blurry, or with large black bars.
+fn misfit(now: (u32, u32), ideal: (u32, u32)) -> bool {
+    let shape = |s: (u32, u32)| s.0 as f64 / s.1 as f64;
+    let ratio = shape(ideal) / shape(now);
+    !(0.9..=1.1).contains(&ratio) || ideal.1 as f64 > now.1 as f64 * 1.1
 }
 
 /// Runs until `stop` is set or the window goes away. `opened` receives the
@@ -179,13 +200,14 @@ pub fn run(
         let item: GraphicsCaptureItem =
             windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?.CreateForWindow(window)?;
         let mut size = item.Size()?;
-        let (width, height) = output_size(size, config.height);
+        let mut area = area_of(window, size);
+        let (width, height) = output_size(area, config.height);
         let settings = Settings { width, height, fps: config.fps, bitrate: config.bitrate };
         let encoder = Encoder::new(&device, adapter.AdapterLuid, settings, opened(width, height))?;
         let gpu = String::from_utf16_lossy(&adapter.Description);
         crate::log!(
             "capture {}x{} -> {width}x{height} a {} i/s | {} | {}",
-            size.Width, size.Height, config.fps, gpu.trim_end_matches('\0'), encoder.name
+            area.right - area.left, area.bottom - area.top, config.fps, gpu.trim_end_matches('\0'), encoder.name
         );
 
         const FORMAT: DirectXPixelFormat = DirectXPixelFormat::B8G8R8A8UIntNormalized;
@@ -211,10 +233,28 @@ pub fn run(
         session.StartCapture()?;
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
 
-        let mut converter = Converter::new(&device, &context, size, &settings, false)?;
+        let mut converter = Converter::new(&device, &context, size, area, &settings, false)?;
         let (mut due, mut last) = (0i64, 0i64);
+        let (mut looked, mut misfits) = (Instant::now(), 0);
         while !stop.load(Relaxed) && !closed.load(Relaxed) {
             WaitForSingleObject(arrived, 500);
+            if looked.elapsed() >= Duration::from_millis(500) {
+                looked = Instant::now();
+                // Its title bar may come and go without a change of size.
+                if let Some(new) = crate::game::picture_area(window, size.Width, size.Height)
+                    && new != area
+                {
+                    area = new;
+                    converter = Converter::new(&device, &context, size, area, &settings, false)?;
+                }
+                let wrong = crate::game::in_use(window) && misfit((width, height), output_size(area, config.height));
+                misfits = if wrong { misfits + 1 } else { 0 };
+                if misfits > 5 {
+                    crate::log!("la fenetre a change de taille : {}x{}", area.right - area.left, area.bottom - area.top);
+                    stats.resized.store(true, Relaxed);
+                    break;
+                }
+            }
             while let Ok(frame) = pool.TryGetNextFrame() {
                 let time = frame.SystemRelativeTime()?.duration;
                 if last > 0 {
@@ -230,7 +270,8 @@ pub fn run(
                     if now.Width > 0 && now.Height > 0 {
                         size = now;
                         pool.Recreate(&winrt, FORMAT, 2, size)?;
-                        converter = Converter::new(&device, &context, size, &settings, false)?;
+                        area = area_of(window, size);
+                        converter = Converter::new(&device, &context, size, area, &settings, false)?;
                     }
                     continue;
                 }

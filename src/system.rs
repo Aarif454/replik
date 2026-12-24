@@ -12,6 +12,7 @@ use windows::Win32::System::Ole::{CF_HDROP, CF_UNICODETEXT};
 use windows::Win32::System::Registry::*;
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyNameTextW, MAPVK_VK_TO_VSC, MapVirtualKeyW};
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -99,28 +100,45 @@ pub fn open_window() -> Option<HWND> {
     None
 }
 
-/// Title of the recorder's hidden window, which tells what it is doing.
-pub fn status_title(game: Option<&str>) -> String {
-    game.map(|g| format!("{RECORDS}{g}")).unwrap_or_default()
+/// Title of the recorder's hidden window, which tells what it is doing: the
+/// name of the game and its program.
+pub fn status_title(game: Option<(&str, &str)>) -> String {
+    game.map(|(title, program)| format!("{RECORDS}{title}\t{program}")).unwrap_or_default()
 }
 
 const RECORDS: &str = "Replik enregistre ";
 
-/// The game being recorded, "" while waiting for one, or `None` when the
-/// recorder is not running.
-pub fn recorder_status() -> Option<String> {
+/// The game being recorded and its program, "" while waiting for one, or
+/// `None` when the recorder is not running.
+pub fn recorder_status() -> Option<(String, String)> {
     unsafe {
         let window = FindWindowW(&instance("moteur"), PCWSTR::null()).ok()?;
-        let mut text = [0u16; 128];
+        let mut text = [0u16; 256];
         let length = GetWindowTextW(window, &mut text);
         let title = String::from_utf16_lossy(&text[..length.max(0) as usize]);
-        Some(title.strip_prefix(RECORDS).unwrap_or_default().to_string())
+        let (title, program) = title.strip_prefix(RECORDS).and_then(|t| t.split_once('\t')).unwrap_or_default();
+        Some((title.to_string(), program.to_string()))
     }
 }
 
 pub fn today() -> [i64; 3] {
     let t = unsafe { GetLocalTime() };
     [t.wYear as i64, t.wMonth as i64, t.wDay as i64]
+}
+
+/// The date and the time that the user's clock showed at that moment.
+pub fn local_time(time: std::time::SystemTime) -> [i64; 6] {
+    // Since 1601 for Windows, in 100 ns units.
+    const TO_1970: u64 = 116_444_736_000_000_000;
+    let since = time.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    let ticks = since.as_nanos() as u64 / 100 + TO_1970;
+    let (mut world, mut here) = (SYSTEMTIME::default(), SYSTEMTIME::default());
+    let file = FILETIME { dwLowDateTime: ticks as u32, dwHighDateTime: (ticks >> 32) as u32 };
+    unsafe {
+        let _ = FileTimeToSystemTime(&file, &mut world);
+        let _ = SystemTimeToTzSpecificLocalTime(None, &world, &mut here);
+    }
+    [here.wYear, here.wMonth, here.wDay, here.wHour, here.wMinute, here.wSecond].map(i64::from)
 }
 
 /// The name printed on the user's own keyboard.

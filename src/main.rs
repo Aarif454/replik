@@ -4,6 +4,7 @@
 
 mod clip;
 mod cut;
+mod games;
 mod library;
 mod links;
 mod logo;

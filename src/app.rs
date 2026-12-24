@@ -33,7 +33,6 @@ use crate::{audio, game, install, log, system};
 struct Options {
     settings: Settings,
     game: Option<String>,
-    title: Option<String>,
     /// Test helpers: save a clip, or quit, after that many seconds of capture.
     clip_after: Option<u64>,
     quit_after: Option<u64>,
@@ -41,7 +40,7 @@ struct Options {
 
 impl Options {
     fn new(settings: Settings) -> Self {
-        Self { settings, game: None, title: None, clip_after: None, quit_after: None }
+        Self { settings, game: None, clip_after: None, quit_after: None }
     }
 }
 
@@ -60,7 +59,7 @@ replik [options]     essai sans icone, qui ignore les reglages enregistres
   --applis A,B       autres programmes a enregistrer (aucun par defaut)
   --dossier CHEMIN   ou ranger les clips (Videos\\Replik par defaut)
   --jeu NOM          ne suivre que cet executable (sans .exe)
-  --titre TITRE      test : suivre la fenetre qui porte ce titre
+  --titre TITRE      test : faire comme si la fenetre qui porte ce titre etait devant
   --clip-apres N     test : clip automatique apres N secondes
   --quitter-apres N  test : quitter apres N secondes de capture";
 
@@ -91,7 +90,7 @@ fn options() -> std::result::Result<Options, String> {
             }
             "--dossier" => s.folder = value.clone().into(),
             "--jeu" => o.game = Some(value.trim_end_matches(".exe").to_string()),
-            "--titre" => o.title = Some(value.clone()),
+            "--titre" => game::PRETEND.set(value.clone()).unwrap_or_default(),
             "--clip-apres" => o.clip_after = Some(number(0.0, 1e6)? as u64),
             "--quitter-apres" => o.quit_after = Some(number(0.0, 1e6)? as u64),
             _ => return Err(HELP.into()),
@@ -163,7 +162,7 @@ impl Recording {
         let (busy, idle) = channel();
         let stop = Arc::new(AtomicBool::new(false));
         let stats = Arc::new(Stats::default());
-        log!("jeu : {} (pid {})", game.name, game.pid);
+        log!("jeu : {} ({}, pid {})", game.title, game.name, game.pid);
 
         let (sender, flag, pid) = (packets.clone(), stop.clone(), game.pid);
         let sound = std::thread::Builder::new().name("son".into()).spawn(move || {
@@ -208,7 +207,7 @@ impl Recording {
 
     fn save(&self, s: &Settings, epoch: i64) {
         let asked = Instant::now();
-        let path = clip_path(&s.folder, &self.game.name);
+        let path = clip_path(&s.folder, &self.game.title);
         let shown = path.display().to_string();
         let (chime, writing) = (s.chime, self.busy.clone());
         let done = move |result: std::io::Result<clip::Saved>| {
@@ -241,7 +240,7 @@ impl Recording {
         // Until the clips are written and the buffer erased.
         drop((self.packets, self.busy));
         let _ = self.idle.recv_timeout(Duration::from_secs(10));
-        log!("fin de la capture de {}", self.game.name);
+        log!("fin de la capture de {}", self.game.title);
     }
 }
 
@@ -431,10 +430,11 @@ pub fn run() -> Result<()> {
             if !quiet {
                 system::start_self(Some("--fenetre"));
             }
-            let mut o = Options::new(settings);
             // Test helper, as `--titre` but with everything else as usual.
-            o.title = std::env::var("REPLIK_TITRE").ok();
-            record(o, Some(watch))
+            if let Ok(title) = std::env::var("REPLIK_TITRE") {
+                let _ = game::PRETEND.set(title);
+            }
+            record(Options::new(settings), Some(watch))
         }
         Some(_) => match options() {
             Ok(o) => record(o, None),
@@ -504,23 +504,24 @@ fn record(mut o: Options, mut watch: Option<Watch>) -> Result<()> {
         forget_old_buffers();
     }
     // A window that refused to be captured, left alone for a while.
-    let mut refused: Option<(u32, Instant)> = None;
+    let mut refused: Option<(HWND, Instant)> = None;
+    let mut finder = game::Finder::default();
 
     // Only the installed Replik keeps itself up to date.
     let mut upkeep = (watch.is_some() && install::installed()).then(Upkeep::new);
 
     let mut recording: Option<Recording> = None;
-    let mut shown: Option<Option<String>> = None;
+    let mut shown: Option<Option<(String, String)>> = None;
     let (mut checked, mut reported) = (Instant::now(), Instant::now());
     let (mut clipped, mut encoded) = (false, 0);
     loop {
-        let current = recording.as_ref().map(|r| r.game.name.clone());
+        let current = recording.as_ref().map(|r| (r.game.title.clone(), r.game.name.clone()));
         if shown.as_ref() != Some(&current) {
             unsafe {
-                let _ = SetWindowTextW(window, &HSTRING::from(system::status_title(current.as_deref())));
+                let _ = SetWindowTextW(window, &HSTRING::from(system::status_title(current.as_ref().map(|(t, n)| (t.as_str(), n.as_str())))));
             }
             if let Some(tray) = &tray {
-                tray.show(current.as_deref());
+                tray.show(current.as_ref().map(|(title, _)| title.as_str()));
             }
             shown = Some(current);
         }
@@ -559,6 +560,11 @@ fn record(mut o: Options, mut watch: Option<Watch>) -> Result<()> {
             let old = std::mem::replace(&mut o.settings, system::load_settings());
             describe(&o.settings);
             KEY.set(o.settings.key);
+            // The user has just said that this is not a game.
+            let unwanted = |r: &Recording| game::choice(&o.settings.games, &r.game.name) == Some(false);
+            if recording.as_ref().is_some_and(unwanted) {
+                recording.take().unwrap().finish();
+            }
             if !old.records_like(&o.settings)
                 && let Some(r) = recording.take()
             {
@@ -573,18 +579,17 @@ fn record(mut o: Options, mut watch: Option<Watch>) -> Result<()> {
         }
         if recording.as_ref().is_some_and(|r| r.capture.is_finished()) {
             let r = recording.take().unwrap();
-            if r.started.elapsed() < Duration::from_secs(5) {
-                refused = Some((r.game.pid, Instant::now()));
+            // A window that closes, or changes size, may come back at once.
+            let expected = r.stats.resized.load(Relaxed) || !game::shown(r.game.window);
+            if r.started.elapsed() < Duration::from_secs(5) && !expected {
+                refused = Some((r.game.window, Instant::now()));
             }
             r.finish();
         }
-        let found = match &o.title {
-            Some(title) => game::titled(title),
-            None => game::in_front(o.game.as_deref()),
-        };
+        let found = finder.in_front(o.game.as_deref(), &o.settings.games);
         if let Some(game) = found
-            && recording.as_ref().is_none_or(|r| r.game.pid != game.pid)
-            && refused.is_none_or(|(pid, when)| pid != game.pid || when.elapsed() > Duration::from_secs(60))
+            && recording.as_ref().is_none_or(|r| r.game.pid != game.pid || !game::shown(r.game.window))
+            && refused.is_none_or(|(window, when)| window != game.window || when.elapsed() > Duration::from_secs(60))
         {
             if let Some(old) = recording.take() {
                 old.finish();

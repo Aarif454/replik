@@ -16,9 +16,9 @@ use windows::Win32::UI::WindowsAndMessaging::{SW_RESTORE, SetForegroundWindow, S
 use crate::cloud::{self, Account, Friend};
 use crate::cut::Progress;
 use crate::editor::{Editor, Outcome};
-use crate::library::{self, Item};
+use crate::library::{self, Filter, Item};
 use crate::links::{self, Link, Order};
-use crate::settings::{self, App, DISCORD_SIZES, QUALITIES, Settings};
+use crate::settings::{self, App, DISCORD_SIZES, GameChoice, QUALITIES, Settings};
 use crate::{recode, share};
 use crate::system;
 
@@ -38,9 +38,12 @@ const CUT: &str = "\u{E8C6}";
 const SHARE: &str = "\u{E72D}";
 const FOLDER: &str = "\u{E838}";
 const TRASH: &str = "\u{E74D}";
+const DOWN: &str = "\u{E70D}";
 
 /// Clips shown at first, and added by each click on the button below them.
 const PAGE: usize = 60;
+/// Pictures kept in memory: those on the screen and some around, not all.
+const PICTURES: usize = 48;
 const CONTROLS: f32 = 300.0;
 const SWITCH: Vec2 = vec2(42.0, 24.0);
 
@@ -218,7 +221,7 @@ type Status = Result<(Account, Vec<Friend>), (String, bool)>;
 
 enum News {
     Clips(Vec<Item>),
-    Picture(PathBuf, ColorImage),
+    Picture(PathBuf, Option<ColorImage>),
     Folder(PathBuf),
     /// Whether the code was just given, and what the service says about it.
     Account(bool, Status),
@@ -235,15 +238,18 @@ struct Window {
     autostart: bool,
     logo: TextureHandle,
     clips: Option<Vec<Item>>,
-    pictures: HashMap<PathBuf, TextureHandle>,
+    pictures: Pictures,
     limit: usize,
+    filter: Filter,
+    oldest: bool,
     news: Receiver<News>,
     tell: Sender<News>,
-    /// The folder to look into, for the thread that lists the clips.
-    look: Sender<PathBuf>,
-    status: Option<String>,
+    look: Sender<Look>,
+    status: Option<(String, String)>,
     /// Programs that could be added to the clips.
     heard: Vec<String>,
+    /// Programs with a window, which could be games.
+    open: Vec<String>,
     checked: Instant,
     /// Waiting for a key, once every key has been released.
     asking: Option<bool>,
@@ -269,36 +275,85 @@ struct Window {
     frames: u32,
 }
 
+/// What the window asks to the thread that lists the clips.
+enum Look {
+    /// Into this folder from now on, or again.
+    Folder(PathBuf),
+    /// At the picture of this clip.
+    Picture(PathBuf),
+}
+
+/// The pictures of the clips on the screen, and when they were last seen there.
+#[derive(Default)]
+struct Pictures {
+    /// `None` until it is read, or if there is none.
+    known: HashMap<PathBuf, (Option<TextureHandle>, u64)>,
+}
+
+impl Pictures {
+    fn show(&mut self, path: &Path, frame: u64, look: &Sender<Look>) -> Option<&TextureHandle> {
+        if !self.known.contains_key(path) {
+            let _ = look.send(Look::Picture(path.into()));
+            self.known.insert(path.into(), (None, frame));
+        }
+        let (picture, seen) = self.known.get_mut(path)?;
+        *seen = frame;
+        picture.as_ref()
+    }
+
+    /// Forgets the ones that left the screen first, once there are too many.
+    fn trim(&mut self, frame: u64) {
+        if self.known.len() > PICTURES {
+            let mut ages: Vec<u64> = self.known.values().map(|(_, seen)| *seen).collect();
+            ages.sort_unstable();
+            let oldest = ages[ages.len() - PICTURES];
+            self.known.retain(|_, (_, seen)| *seen >= oldest || *seen == frame);
+        }
+    }
+}
+
 /// Lists the clips and reads their pictures away from the window.
-fn librarian(ctx: Context, tell: Sender<News>, folders: Receiver<PathBuf>, mut folder: PathBuf) {
+fn librarian(ctx: Context, tell: Sender<News>, asked: Receiver<Look>, mut folder: PathBuf) {
     unsafe {
         use windows::Win32::System::Com::*;
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
     let mut known: Option<Vec<Item>> = None;
-    let mut done = std::collections::HashSet::new();
+    let mut pictures = Vec::new();
     loop {
-        let clips = library::scan(&folder);
+        let clips = library::scan(&folder, known.as_deref().unwrap_or_default(), system::local_time);
         if known.as_ref() != Some(&clips) {
             if tell.send(News::Clips(clips.clone())).is_err() {
                 return;
             }
             ctx.request_repaint();
-            for clip in clips.iter().take(PAGE * 4) {
-                if done.insert(clip.path.clone())
-                    && let Ok((w, h, pixels)) = system::thumbnail(&clip.path, 400, 225)
-                {
-                    let image = ColorImage::from_rgba_unmultiplied([w, h], &pixels);
-                    let _ = tell.send(News::Picture(clip.path.clone(), image));
-                    ctx.request_repaint();
-                }
-            }
             known = Some(clips);
         }
-        match folders.recv_timeout(Duration::from_secs(2)) {
-            Ok(new) => folder = new,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-            Err(_) => return,
+        let next = Instant::now() + Duration::from_secs(2);
+        loop {
+            // The last one asked is the most likely to still be on the screen.
+            let wait = if pictures.is_empty() { next.saturating_duration_since(Instant::now()) } else { Duration::ZERO };
+            match asked.recv_timeout(wait) {
+                Ok(Look::Picture(path)) => {
+                    pictures.push(path);
+                    continue;
+                }
+                Ok(Look::Folder(new)) => {
+                    folder = new;
+                    break;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(_) => return,
+            }
+            if let Some(path) = pictures.pop() {
+                let image = system::thumbnail(&path, 400, 225).ok();
+                let image = image.map(|(w, h, pixels)| ColorImage::from_rgba_unmultiplied([w, h], &pixels));
+                let _ = tell.send(News::Picture(path, image));
+                ctx.request_repaint();
+            }
+            if Instant::now() >= next {
+                break;
+            }
         }
     }
 }
@@ -320,13 +375,16 @@ impl Window {
             autostart: system::starts_with_windows(),
             logo: ctx.load_texture("logo", logo, TextureOptions::LINEAR),
             clips: None,
-            pictures: HashMap::new(),
+            pictures: Pictures::default(),
             limit: PAGE,
+            filter: Filter::All,
+            oldest: false,
             news,
             tell,
             look,
             status: system::recorder_status(),
             heard: Vec::new(),
+            open: Vec::new(),
             checked: Instant::now(),
             asking: None,
             editor: None,
@@ -350,15 +408,26 @@ impl Window {
         while let Ok(news) = self.news.try_recv() {
             match news {
                 News::Clips(clips) => {
-                    self.pictures.retain(|path, _| clips.iter().any(|c| c.path == *path));
+                    // A clip that was replaced needs its new picture.
+                    let before = self.clips.take().unwrap_or_default();
+                    let changed = |c: &Item| clips.iter().all(|n| n.path != c.path || n.modified != c.modified);
+                    for clip in before.iter().filter(|c| changed(c)) {
+                        self.pictures.known.remove(&clip.path);
+                    }
+                    if let Filter::Game(name) = &self.filter
+                        && !library::games(&clips).iter().any(|(n, _)| n.to_lowercase() == name.to_lowercase())
+                    {
+                        self.filter = Filter::All;
+                    }
                     if self.picture.as_ref().is_some_and(|p| p.contains("couper")) && self.editor.is_none() {
                         self.editor = clips.first().and_then(|c| Editor::open(ctx, c.clone()).ok());
                     }
                     self.clips = Some(clips);
                 }
                 News::Picture(path, image) => {
-                    let texture = ctx.load_texture("clip", image, TextureOptions::LINEAR);
-                    self.pictures.insert(path, texture);
+                    if let Some((picture, _)) = self.pictures.known.get_mut(&path) {
+                        *picture = image.map(|i| ctx.load_texture("clip", i, TextureOptions::LINEAR));
+                    }
                 }
                 News::Folder(folder) => self.settings.folder = folder,
                 News::Words(words) => self.notice = Some((words, Instant::now())),
@@ -395,6 +464,7 @@ impl Window {
             self.status = system::recorder_status();
             if self.tab == Tab::Settings {
                 self.heard = crate::programs::heard();
+                self.open = crate::game::open_programs();
             }
             let now = cloud::now();
             self.links.retain(|l| l.expires > now);
@@ -496,7 +566,7 @@ impl Window {
             Ok(_) => "Clip reçu, il est rangé avec les tiens".to_string(),
         };
         self.notice = Some((text, Instant::now()));
-        let _ = self.look.send(self.settings.folder.clone());
+        let _ = self.look.send(Look::Folder(self.settings.folder.clone()));
     }
 
     fn obey(&mut self, ctx: &Context, order: Order) {
@@ -553,7 +623,8 @@ impl Window {
         }
         if self.settings.folder != self.saved.folder {
             self.clips = None;
-            let _ = self.look.send(self.settings.folder.clone());
+            self.filter = Filter::All;
+            let _ = self.look.send(Look::Folder(self.settings.folder.clone()));
         }
         if let Err(e) = self.settings.save(&system::settings_path()) {
             self.notice = Some((format!("Réglages non enregistrés : {e}"), Instant::now()));
@@ -603,7 +674,7 @@ impl Window {
                 }
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let (color, text) = match self.status.as_deref() {
+                let (color, text) = match self.status.as_ref().map(|(title, _)| title.as_str()) {
                     None => (Color32::from_rgb(0xE5, 0xB4, 0x4B), "Replik est arrêté".to_string()),
                     Some("") => (WEAK, "En attente d'un jeu".to_string()),
                     Some(game) => (ACCENT, format!("Enregistre {game}")),
@@ -655,24 +726,41 @@ impl Window {
             let columns = ((width + GAP) / (260.0 + GAP)).floor().max(1.0);
             let card = ((width + GAP) / columns - GAP).floor();
             ui.spacing_mut().item_spacing = vec2(GAP, GAP);
-            for row in clips[..clips.len().min(self.limit)].chunks(columns as usize) {
-                ui.horizontal_top(|ui| {
-                    for clip in row {
-                        let sharing = self.sharing.as_ref().filter(|s| s.clip == clip.path);
-                        let state = State {
-                            doomed: self.doomed.as_ref() == Some(&clip.path),
-                            sharing: sharing.map(|s| (s.way, s.progress.done.load(Relaxed))),
-                            link: self.links.iter().find(|l| l.clip == clip.path),
-                            discord: self.settings.discord,
-                        };
-                        let asked = show_clip(ui, clip, self.pictures.get(&clip.path), card, today, &state);
-                        if let Some(asked) = asked {
-                            answer = Some((asked, clip.path.clone()));
+            let frame = ui.ctx().cumulative_frame_nr();
+            filters(ui, clips, &mut self.settings.by_game, &mut self.filter, &mut self.oldest);
+            let groups = library::arrange(clips, &self.filter, self.settings.by_game, self.oldest, today);
+            let total: usize = groups.iter().map(|(_, g)| g.len()).sum();
+            let mut left = self.limit;
+            for (name, group) in &groups {
+                if left == 0 {
+                    break;
+                }
+                heading(ui, name, group.len());
+                let shown = &group[..group.len().min(left)];
+                left -= shown.len();
+                for row in shown.chunks(columns as usize) {
+                    ui.horizontal_top(|ui| {
+                        for clip in row.iter().map(|i| &clips[*i]) {
+                            let sharing = self.sharing.as_ref().filter(|s| s.clip == clip.path);
+                            let state = State {
+                                doomed: self.doomed.as_ref() == Some(&clip.path),
+                                sharing: sharing.map(|s| (s.way, s.progress.done.load(Relaxed))),
+                                link: self.links.iter().find(|l| l.clip == clip.path),
+                                discord: self.settings.discord,
+                            };
+                            let place = Rect::from_min_size(ui.cursor().min, vec2(card, card));
+                            let near = ui.is_rect_visible(place.expand(120.0));
+                            let picture = if near { self.pictures.show(&clip.path, frame, &self.look) } else { None };
+                            let asked = show_clip(ui, clip, picture, card, today, &state);
+                            if let Some(asked) = asked {
+                                answer = Some((asked, clip.path.clone()));
+                            }
                         }
-                    }
-                });
+                    });
+                }
             }
-            if clips.len() > self.limit {
+            self.pictures.trim(frame);
+            if total > self.limit {
                 ui.vertical_centered(|ui| {
                     if ui.button("Afficher plus de clips").clicked() {
                         self.limit += PAGE;
@@ -773,6 +861,42 @@ impl Window {
                         }
                     });
                 });
+                section(ui, "Jeux", |ui| {
+                    let mut removed = None;
+                    for (i, game) in s.games.iter().enumerate() {
+                        let help = if game.on { "Toujours enregistré" } else { "Jamais enregistré" };
+                        row(ui, &title(&game.name), help, |ui| {
+                            if ui.button("Retirer").clicked() {
+                                removed = Some(i);
+                            }
+                        });
+                    }
+                    if let Some(i) = removed {
+                        s.games.remove(i);
+                    }
+                    let questions = [
+                        ("Un jeu n'est pas détecté ?", "Lance-le, puis choisis-le ici", true),
+                        ("Un programme est pris pour un jeu ?", "Choisis-le ici, il ne sera plus enregistré", false),
+                    ];
+                    for (question, help, on) in questions {
+                        row(ui, question, help, |ui| {
+                            ui.menu_button("Choisir", |ui| {
+                                ui.set_min_width(180.0);
+                                let known = |n: &str| s.games.iter().any(|g| g.name.eq_ignore_ascii_case(n));
+                                let names: Vec<_> = self.open.iter().filter(|n| !known(n)).cloned().collect();
+                                if names.is_empty() {
+                                    ui.label(RichText::new("Aucun autre programme ouvert").color(WEAK));
+                                }
+                                for name in names {
+                                    if ui.button(title(&name)).clicked() {
+                                        s.games.push(GameChoice { name, on });
+                                        ui.close();
+                                    }
+                                }
+                            });
+                        });
+                    }
+                });
                 section(ui, "Son", |ui| {
                     row(ui, "Jeu", "", |ui| {
                         // Same column as the sliders below, which have a switch.
@@ -804,7 +928,7 @@ impl Window {
                     row(ui, "Autre application", "Musique, navigateur… Lance-la d'abord pour la voir ici", |ui| {
                         ui.menu_button("Ajouter", |ui| {
                             ui.set_min_width(180.0);
-                            let game = self.status.as_deref().unwrap_or_default();
+                            let game = self.status.as_ref().map(|(_, program)| program.as_str()).unwrap_or_default();
                             let known = |n: &str| n.eq_ignore_ascii_case(game) || s.apps.iter().any(|a| a.name.eq_ignore_ascii_case(n));
                             let new: Vec<_> = self.heard.iter().filter(|n| !known(n)).cloned().collect();
                             if new.is_empty() {
@@ -1078,7 +1202,7 @@ fn show_clip(
     };
     put(ui, line(8.0), RichText::new(&clip.game).font(semibold(14.5)));
     let size = format!("{} Mo", (clip.bytes as f64 / 1e6).ceil());
-    let about = clip.taken.map_or(size.clone(), |t| format!("{} · {size}", library::when(t, today)));
+    let about = format!("{} · {size}", library::when(clip.date, today));
     put(ui, line(28.0), RichText::new(about).size(12.5).color(WEAK));
 
     let action = |icon: &str, from_right: f32, name: &str| {
@@ -1124,6 +1248,69 @@ fn show_clip(
         wanted = Some(Answer::Ask);
     }
     wanted
+}
+
+/// How the clips are arranged, and which ones are shown.
+fn filters(ui: &mut Ui, clips: &[Item], by_game: &mut bool, filter: &mut Filter, oldest: &mut bool) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        for (name, way) in [("Par date", false), ("Par jeu", true)] {
+            let on = *by_game == way;
+            let text = RichText::new(name).color(if on { ON_ACCENT } else { TEXT });
+            if ui.add(Button::new(text).fill(if on { ACCENT } else { RAISED })).clicked() {
+                *by_game = way;
+            }
+        }
+        ui.add_space(10.0);
+        let received = clips.iter().filter(|c| c.received).count();
+        let mut names = vec![(Filter::All, "Tous les jeux".to_string(), clips.len())];
+        names.extend(library::games(clips).into_iter().map(|(name, count)| (Filter::Game(name.clone()), name, count)));
+        if received > 0 {
+            names.push((Filter::Received, "Clips reçus".into(), received));
+        }
+        let now = match &*filter {
+            Filter::All => "Tous les jeux",
+            Filter::Game(name) => name,
+            Filter::Received => "Clips reçus",
+        };
+        let label = |name: &str| match name.char_indices().nth(34) {
+            Some((at, _)) => format!("{}…", &name[..at]),
+            None => name.to_string(),
+        };
+        let mut chosen = None;
+        let mut text = epaint::text::LayoutJob::default();
+        let format = |font| TextFormat { font_id: font, color: TEXT, valign: Align::Center, ..Default::default() };
+        text.append(&label(now), 0.0, format(FontId::proportional(14.5)));
+        text.append(DOWN, 10.0, format(icons(9.0)));
+        ui.menu_button(text, |ui| {
+            ui.set_min_width(230.0);
+            ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                for (kind, name, count) in names {
+                    let on = kind == *filter;
+                    let name = RichText::new(format!("{}  ({count})", label(&name))).color(if on { ACCENT } else { TEXT });
+                    if ui.add(Button::new(name).fill(CARD).min_size(vec2(230.0, 0.0))).clicked() {
+                        chosen = Some(kind);
+                        ui.close();
+                    }
+                }
+            });
+        });
+        if let Some(chosen) = chosen {
+            *filter = chosen;
+        }
+        if ui.button(if *oldest { "Plus anciens d'abord" } else { "Plus récents d'abord" }).on_hover_text("Inverser l'ordre").clicked() {
+            *oldest = !*oldest;
+        }
+    });
+}
+
+fn heading(ui: &mut Ui, name: &str, count: usize) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        ui.label(RichText::new(name).font(semibold(16.0)));
+        ui.label(RichText::new(count.to_string()).color(WEAK));
+    });
 }
 
 enum Wish {

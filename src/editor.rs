@@ -196,9 +196,7 @@ impl Editor {
             }
             ui.add_space(6.0);
             ui.label(RichText::new(&self.clip.game).font(semibold(16.0)));
-            if let Some(taken) = self.clip.taken {
-                ui.label(RichText::new(library::when(taken, crate::system::today())).color(WEAK));
-            }
+            ui.label(RichText::new(library::when(self.clip.date, crate::system::today())).color(WEAK));
         });
 
         let below = STRIP + 46.0 + 3.0 * ui.spacing().item_spacing.y + 8.0;

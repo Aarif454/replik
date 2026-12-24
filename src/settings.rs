@@ -20,6 +20,14 @@ pub struct App {
     pub volume: u32,
 }
 
+/// What the user decided about a program that was not, or wrongly, taken for a game.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GameChoice {
+    /// Executable name without its extension.
+    pub name: String,
+    pub on: bool,
+}
+
 /// Always offered, since that is where friends talk.
 pub const DISCORD: &str = "Discord";
 
@@ -43,6 +51,9 @@ pub struct Settings {
     pub code: String,
     /// Plays a sound once the clip is saved.
     pub chime: bool,
+    pub games: Vec<GameChoice>,
+    /// How the window arranges the clips.
+    pub by_game: bool,
 }
 
 impl Settings {
@@ -61,6 +72,8 @@ impl Settings {
             discord: DISCORD_SIZES[0],
             code: String::new(),
             chime: true,
+            games: Vec::new(),
+            by_game: false,
         }
     }
 
@@ -96,6 +109,13 @@ impl Settings {
                 "taille_discord" => number(&mut s.discord, 5, 1000),
                 "code_de_partage" if value.bytes().all(|b| b.is_ascii_alphanumeric()) => s.code = value.into(),
                 "son_de_confirmation" => s.chime = value == "oui",
+                "trier_par_jeu" => s.by_game = value == "oui",
+                "jeu" => {
+                    if let Some((on, name)) = value.split_once(' ') {
+                        s.games.retain(|g| !g.name.eq_ignore_ascii_case(name));
+                        s.games.push(GameChoice { name: name.into(), on: on == "oui" });
+                    }
+                }
                 _ => {}
             }
         }
@@ -109,9 +129,10 @@ impl Settings {
             .iter()
             .map(|a| format!("application = {} {} {}\n", yes(a.on), a.volume, a.name))
             .collect();
+        let games: String = self.games.iter().map(|g| format!("jeu = {} {}\n", yes(g.on), g.name)).collect();
         format!(
             "duree = {}\ntouche = {}\ndossier = {}\nvolume_jeu = {}\nmicro = {}\nvolume_micro = {}\n\
-             hauteur = {}\ndebit = {}\nimages_par_seconde = {}\ntaille_discord = {}\ncode_de_partage = {}\nson_de_confirmation = {}\n{apps}",
+             hauteur = {}\ndebit = {}\nimages_par_seconde = {}\ntaille_discord = {}\ncode_de_partage = {}\nson_de_confirmation = {}\ntrier_par_jeu = {}\n{apps}{games}",
             self.seconds,
             self.key,
             self.folder.display(),
@@ -124,6 +145,7 @@ impl Settings {
             self.discord,
             self.code,
             yes(self.chime),
+            yes(self.by_game),
         )
     }
 
@@ -143,7 +165,16 @@ impl Settings {
 
     /// Whether going from `self` to `other` needs a new recording.
     pub fn records_like(&self, other: &Self) -> bool {
-        let kept = |s: &Self| Self { key: 0, folder: PathBuf::new(), discord: 0, code: String::new(), chime: false, ..s.clone() };
+        let kept = |s: &Self| Self {
+            key: 0,
+            folder: PathBuf::new(),
+            discord: 0,
+            code: String::new(),
+            chime: false,
+            games: Vec::new(),
+            by_game: false,
+            ..s.clone()
+        };
         kept(self) == kept(other)
     }
 
@@ -183,6 +214,8 @@ mod tests {
             mic: false,
             chime: false,
             code: "AbC123".into(),
+            by_game: true,
+            games: vec![GameChoice { name: "Mon jeu".into(), on: true }, GameChoice { name: "vlc".into(), on: false }],
             apps: vec![
                 App { name: DISCORD.into(), on: false, volume: 80 },
                 App { name: "Ma Musique 2".into(), on: true, volume: 30 },
@@ -196,14 +229,14 @@ mod tests {
     fn a_damaged_file_falls_back_to_the_defaults() {
         let d = Settings::new("x".into());
         assert_eq!(Settings::parse("", "x".into()), d);
-        assert_eq!(Settings::parse("duree = beaucoup\nn'importe quoi\ntouche=\ndossier =\napplication = oui", "x".into()), d);
+        assert_eq!(Settings::parse("duree = beaucoup\nn'importe quoi\ntouche=\ndossier =\napplication = oui\njeu = oui", "x".into()), d);
         assert_eq!(Settings::parse("duree = 99999", "x".into()).seconds, 300);
     }
 
     #[test]
     fn only_some_changes_restart_the_recording() {
         let a = Settings::new("x".into());
-        assert!(a.records_like(&Settings { key: 1, discord: 50, chime: false, folder: "z".into(), ..a.clone() }));
+        assert!(a.records_like(&Settings { key: 1, discord: 50, chime: false, by_game: true, folder: "z".into(), ..a.clone() }));
         assert!(!a.records_like(&Settings { seconds: 30, ..a.clone() }));
         assert!(!a.records_like(&Settings { mic: false, ..a.clone() }));
     }
