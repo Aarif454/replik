@@ -646,8 +646,8 @@ fn show_clip(
     };
     put(ui, line(8.0), RichText::new(&clip.game).font(semibold(14.5)));
     let size = format!("{} Mo", (clip.bytes as f64 / 1e6).ceil());
-    let cut = if clip.cut { "Coupé  ·  " } else { "" };
-    let about = clip.taken.map_or(size.clone(), |t| format!("{cut}{}  ·  {size}", library::when(t, today)));
+    let cut = if clip.cut { "Coupé · " } else { "" };
+    let about = clip.taken.map_or(size.clone(), |t| format!("{cut}{} · {size}", library::when(t, today)));
     put(ui, line(28.0), RichText::new(about).size(12.5).color(WEAK));
 
     let action = |icon: &str, from_right: f32, name: &str| {
