@@ -259,7 +259,6 @@ impl Track {
     }
 }
 
-/// Interleaves the tracks in half-second chunks, in playback order.
 /// Length of a clip made by Replik, from its first bytes, in milliseconds.
 pub fn duration_ms(head: &[u8]) -> Option<u64> {
     let at = head.windows(4).position(|w| w == b"mvhd")? + 4;
@@ -268,6 +267,7 @@ pub fn duration_ms(head: &[u8]) -> Option<u64> {
     (head[at] == 1).then(|| u64::from_be_bytes(field.try_into().unwrap()))
 }
 
+/// Interleaves the tracks in half-second chunks, in playback order.
 fn interleave(tracks: &[Track]) -> Vec<Chunk> {
     let mut cursor = vec![0usize; tracks.len()];
     let mut time: Vec<f64> = tracks.iter().map(|t| t.start_ms as f64 / 1000.0).collect();

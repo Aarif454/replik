@@ -11,15 +11,15 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
-use windows::Win32::UI::WindowsAndMessaging::{SW_RESTORE, SetForegroundWindow, ShowWindow};
+use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, SW_RESTORE, SetForegroundWindow, ShowWindow};
 
 use crate::cloud::{self, Account, Friend};
 use crate::cut::Progress;
 use crate::editor::{Editor, Outcome};
-use crate::library::{self, Favorites, Filter, Item};
+use crate::library::{self, Favorites, Filter, Item, Search, Sort};
 use crate::links::{self, Link, Order};
 use crate::settings::{self, App, DISCORD_SIZES, GameChoice, QUALITIES, Settings};
-use crate::{chime, recode, share, system};
+use crate::{chime, recode, share, system, toast};
 
 const BACK: Color32 = Color32::from_rgb(0x13, 0x14, 0x16);
 pub const CARD: Color32 = Color32::from_rgb(0x1C, 0x1E, 0x21);
@@ -249,7 +249,9 @@ struct Window {
     pictures: Pictures,
     limit: usize,
     filter: Filter,
-    oldest: bool,
+    /// The clips are shown the other way round.
+    reverse: bool,
+    search: String,
     favorites: Favorites,
     /// Shows nothing else than them.
     only_favorites: bool,
@@ -392,7 +394,8 @@ impl Window {
             pictures: Pictures::default(),
             limit: PAGE,
             filter: Filter::All,
-            oldest: false,
+            reverse: false,
+            search: String::new(),
             favorites: Favorites::load(&settings.folder),
             only_favorites: false,
             naming: None,
@@ -437,6 +440,7 @@ impl Window {
                     for clip in before.iter().filter(|c| changed(c)) {
                         self.pictures.known.remove(&clip.path);
                     }
+                    let _ = self.favorites.settle();
                     if let Filter::Game(name) = &self.filter
                         && !library::games(&clips).iter().any(|(n, _)| n.to_lowercase() == name.to_lowercase())
                     {
@@ -699,8 +703,7 @@ impl Window {
             self.notice = Some(("Ce clip n'a pas pu être renommé. Il est peut-être ouvert ailleurs.".into(), Instant::now()));
             return;
         }
-        item.path = to.clone();
-        item.title = title.trim().to_string();
+        item.renamed(to.clone(), title.trim());
         self.links.iter_mut().filter(|l| l.clip == clip).for_each(|l| l.clip = to.clone());
         if let Some(picture) = self.pictures.known.remove(clip) {
             self.pictures.known.insert(to.clone(), picture);
@@ -782,6 +785,8 @@ impl Window {
         let Some(clips) = &self.clips else { return };
         if let Some(Order::Clip(id)) = pasted.as_deref().and_then(links::order) {
             self.queue.push(id);
+            // Pasted in the search field too.
+            self.search.clear();
         }
         if clips.is_empty() {
             let key = system::key_name(self.settings.key);
@@ -805,14 +810,28 @@ impl Window {
             let card = ((width + GAP) / columns - GAP).floor();
             ui.spacing_mut().item_spacing = vec2(GAP, GAP);
             let frame = ui.ctx().cumulative_frame_nr();
-            filters(ui, clips, &mut self.settings.by_game, &mut self.filter, &mut self.only_favorites, &mut self.oldest);
-            let keep = |c: &Item| self.filter.keeps(c) && (!self.only_favorites || self.favorites.has(&c.path));
-            let groups = library::arrange(clips, keep, self.settings.by_game, self.oldest, today);
+            let choices = Choices {
+                sort: &mut self.settings.sort,
+                filter: &mut self.filter,
+                favorites: &mut self.only_favorites,
+                reverse: &mut self.reverse,
+                search: &mut self.search,
+            };
+            if filters(ui, clips, choices) {
+                self.limit = PAGE;
+            }
+            let search = Search::new(&self.search);
+            let keep = |c: &Item| self.filter.keeps(c) && (!self.only_favorites || self.favorites.has(&c.path)) && search.finds(c);
+            let groups = library::arrange(clips, keep, self.settings.sort, self.reverse, today);
             if groups.is_empty() {
                 ui.vertical_centered(|ui| {
                     ui.add_space(120.0);
-                    ui.label(RichText::new("Aucun favori ici").font(semibold(20.0)));
-                    ui.label(RichText::new("Clique sur l'étoile d'un clip pour le retrouver ici.").color(WEAK));
+                    let (text, help) = match self.search.trim().is_empty() {
+                        true => ("Aucun favori ici", "Clique sur l'étoile d'un clip pour le retrouver ici."),
+                        false => ("Aucun clip trouvé", "Essaie un titre, un jeu ou une date."),
+                    };
+                    ui.label(RichText::new(text).font(semibold(20.0)));
+                    ui.label(RichText::new(help).color(WEAK));
                 });
             }
             let total: usize = groups.iter().map(|(_, g)| g.len()).sum();
@@ -1047,8 +1066,15 @@ impl Window {
                         });
                     });
                 });
-                section(ui, "Son de confirmation", |ui| {
-                    row(ui, "Quand le clip est prêt", "Il n'est pas ajouté à tes clips", |ui| {
+                section(ui, "Quand un clip est prêt", |ui| {
+                    row(ui, "Message à l'écran", "En haut à droite, il n'apparaît pas dans tes clips", |ui| {
+                        toggle(ui, &mut s.toast, "Message à l'écran");
+                        if s.toast && ui.button("Voir").clicked() {
+                            let here = unsafe { GetForegroundWindow() };
+                            toast::show("Clip enregistré", true, here.0 as isize);
+                        }
+                    });
+                    row(ui, "Son de confirmation", "Il n'est pas ajouté à tes clips", |ui| {
                         toggle(ui, &mut s.chime, "Son de confirmation");
                         if s.chime {
                             slider(ui, &mut s.chime_volume, 0..=100, "Volume du son de confirmation", |n| format!("{n} %"));
@@ -1384,7 +1410,7 @@ fn show_clip(
     if name.on_hover_text("Renommer").on_hover_cursor(CursorIcon::PointingHand).clicked() {
         wanted = Some(Answer::Name);
     }
-    let size = format!("{} Mo", (clip.bytes as f64 / 1e6).ceil());
+    let size = library::size(clip.bytes);
     let about = format!("{} · {size}", library::when(clip.date, today));
     put(ui, line(28.0), RichText::new(about).size(12.5).color(WEAK));
 
@@ -1434,14 +1460,24 @@ fn show_clip(
 }
 
 /// How the clips are arranged, and which ones are shown.
-fn filters(ui: &mut Ui, clips: &[Item], by_game: &mut bool, filter: &mut Filter, favorites: &mut bool, oldest: &mut bool) {
+struct Choices<'a> {
+    sort: &'a mut Sort,
+    filter: &'a mut Filter,
+    favorites: &'a mut bool,
+    reverse: &'a mut bool,
+    search: &'a mut String,
+}
+
+/// Whether the search has changed.
+fn filters(ui: &mut Ui, clips: &[Item], choices: Choices) -> bool {
+    let Choices { sort, filter, favorites, reverse, search } = choices;
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-        for (name, way) in [("Par date", false), ("Par jeu", true)] {
-            let on = *by_game == way;
+        for (name, way) in [("Par date", Sort::Date), ("Par jeu", Sort::Game), ("Par taille", Sort::Size)] {
+            let on = *sort == way;
             let text = RichText::new(name).color(if on { ON_ACCENT } else { TEXT });
             if ui.add(Button::new(text).fill(if on { ACCENT } else { RAISED })).clicked() {
-                *by_game = way;
+                *sort = way;
             }
         }
         ui.add_space(10.0);
@@ -1490,10 +1526,27 @@ fn filters(ui: &mut Ui, clips: &[Item], by_game: &mut bool, filter: &mut Filter,
         if ui.add(Button::new(text).fill(if *favorites { ACCENT } else { RAISED })).clicked() {
             *favorites = !*favorites;
         }
-        if ui.button(if *oldest { "Plus anciens d'abord" } else { "Plus récents d'abord" }).on_hover_text("Inverser l'ordre").clicked() {
-            *oldest = !*oldest;
+        let way = match (*sort, *reverse) {
+            (Sort::Size, false) => "Plus lourds d'abord",
+            (Sort::Size, true) => "Plus légers d'abord",
+            (_, false) => "Plus récents d'abord",
+            (_, true) => "Plus anciens d'abord",
+        };
+        if ui.button(way).on_hover_text("Inverser l'ordre").clicked() {
+            *reverse = !*reverse;
         }
-    });
+        let hint = RichText::new("Rechercher").color(WEAK);
+        let field = TextEdit::singleline(search).hint_text(hint).desired_width(170.0).char_limit(60).margin(Margin::symmetric(10, 7));
+        let field = ui.add(field).on_hover_text("Un titre, un jeu ou une date (Ctrl+F)");
+        if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::F)) {
+            field.request_focus();
+        }
+        if field.lost_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
+            search.clear();
+        }
+        field.changed()
+    })
+    .inner
 }
 
 fn heading(ui: &mut Ui, name: &str, count: usize) {

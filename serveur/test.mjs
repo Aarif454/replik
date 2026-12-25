@@ -175,6 +175,8 @@ const essais = {
     let refus = 0;
     for (let i = 0; i < 14; i++) refus += (await api(ADMIN, "PUT", `/api/clips/${id}/morceaux/1`, new Uint8Array(10))).statut === 429;
     assert.equal(refus, 2, "12 essais pour un seul morceau");
+    assert.equal((await api(ADMIN, "PUT", `/api/clips/${id}/image`, new Uint8Array([255, 216, 255]))).statut, 429);
+    assert.equal((await api(ADMIN, "POST", `/api/clips/${id}/fin`, { marques: ["x"] })).statut, 429);
     await api(ADMIN, "DELETE", `/api/clips/${id}`);
     sql("UPDATE envois SET nombre = 99");
     const dernier = await api(ADMIN, "POST", "/api/clips", fiche(10));

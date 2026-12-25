@@ -48,6 +48,7 @@ pub struct Format {
 /// Owns the replay buffer: the capture threads never touch the disk.
 pub fn store(messages: Receiver<Message>, mut ring: Ring, format: Format) {
     let mut sets = ParameterSets::default();
+    let mut failing = false;
     for message in messages {
         match message {
             Message::Packet { stream, key, time, data } => {
@@ -57,12 +58,15 @@ pub fn store(messages: Receiver<Message>, mut ring: Ring, format: Format) {
                 } else {
                     ring.push(stream, key, time, &data)
                 };
-                if let Err(e) = result {
-                    crate::log!("tampon : {e}");
+                // Once is enough for the log.
+                match result {
+                    Err(e) if !std::mem::replace(&mut failing, true) => crate::log!("tampon : {e}"),
+                    _ => {}
                 }
             }
             Message::Save { seconds, until, path, done } => match ring.snapshot() {
                 Ok(snapshot) => {
+                    failing = false;
                     let (sets, format) = (sets.clone(), format.clone());
                     std::thread::spawn(move || done(write(snapshot, &sets, &format, seconds, until, &path)));
                 }
@@ -206,7 +210,7 @@ fn write(
             },
             timescale: AUDIO_RATE,
             start_ms: ((time - start) / 10_000) as u64,
-                enabled: tracks.len() == 1,
+            enabled: tracks.len() == 1,
             // The first packet only prepares the decoder, and plays as silence.
             samples: packets[1..].iter().map(|p| Sample { size: p.len() as u32, duration: AUDIO_FRAME, key: true }).collect(),
         });
@@ -220,22 +224,29 @@ fn write(
     }
     // A half-written clip never carries the final name.
     let partial = path.with_extension("part");
-    let mut out = BufWriter::with_capacity(1 << 20, File::create(&partial)?);
-    out.write_all(&layout.header)?;
-    let mut bytes = layout.header.len() as u64;
-    let mut data = Vec::new();
-    for chunk in &layout.chunks {
-        data.clear();
-        let range = chunk.first..chunk.first + chunk.count;
-        match chunk.track {
-            0 => video[range].iter().try_for_each(|p| snapshot.read(p, &mut data))?,
-            n => sounds[n - 1][1..][range].iter().for_each(|p| data.extend(p)),
+    let fill = || {
+        let mut out = BufWriter::with_capacity(1 << 20, File::create(&partial)?);
+        out.write_all(&layout.header)?;
+        let mut bytes = layout.header.len() as u64;
+        let mut data = Vec::new();
+        for chunk in &layout.chunks {
+            data.clear();
+            let range = chunk.first..chunk.first + chunk.count;
+            match chunk.track {
+                0 => video[range].iter().try_for_each(|p| snapshot.read(p, &mut data))?,
+                n => sounds[n - 1][1..][range].iter().for_each(|p| data.extend(p)),
+            }
+            out.write_all(&data)?;
+            bytes += data.len() as u64;
         }
-        out.write_all(&data)?;
-        bytes += data.len() as u64;
-    }
-    out.into_inner().map_err(|e| e.into_error())?;
-    fs::rename(&partial, path)?;
+        out.into_inner().map_err(|e| e.into_error())?;
+        fs::rename(&partial, path)?;
+        io::Result::Ok(bytes)
+    };
+    // On a full disk, the start of the clip would only take more room.
+    let bytes = fill().inspect_err(|_| {
+        let _ = fs::remove_file(&partial);
+    })?;
     Ok(Saved { seconds: (end - start) as f64 / SECOND as f64, bytes })
 }
 

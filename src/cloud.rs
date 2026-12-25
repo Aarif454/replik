@@ -38,12 +38,25 @@ fn links_path() -> PathBuf {
     system::data_folder().join("liens.txt")
 }
 
-pub fn links() -> Vec<Link> {
-    links::read_links(&fs::read_to_string(links_path()).unwrap_or_default(), now())
+/// The list in this file. One that cannot be read is not an empty one: writing
+/// it again would forget clips that are still online.
+fn read_list(path: &Path) -> io::Result<Vec<Link>> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(links::read_links(&text, now())),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e),
+    }
 }
 
-fn keep_links(links: &[Link]) -> io::Result<()> {
-    fs::write(links_path(), links::write_links(links))
+/// Whole or not at all, even if the computer stops in the middle.
+fn write_list(path: &Path, list: &[Link]) -> io::Result<()> {
+    let partial = path.with_extension("part");
+    fs::write(&partial, links::write_links(list))?;
+    fs::rename(partial, path)
+}
+
+pub fn links() -> Vec<Link> {
+    read_list(&links_path()).unwrap_or_default()
 }
 
 /// Links that must go offline, until the service confirms that they are.
@@ -52,7 +65,7 @@ fn leaving_path() -> PathBuf {
 }
 
 fn leaving() -> Vec<Link> {
-    links::read_links(&fs::read_to_string(leaving_path()).unwrap_or_default(), now())
+    read_list(&leaving_path()).unwrap_or_default()
 }
 
 pub fn anything_leaving() -> bool {
@@ -123,10 +136,10 @@ fn send_file(clip: &Path, light: &Path, code: &str, progress: &Arc<Progress>) ->
     let expires = sent?;
     let link = Link { id, expires, clip: clip.into() };
     let _lists = LISTS.lock().unwrap();
-    let mut all = links();
+    let mut all = read_list(&links_path())?;
     all.retain(|l| l.clip != link.clip);
     all.push(link.clone());
-    keep_links(&all)?;
+    write_list(&links_path(), &all)?;
     Ok(link)
 }
 
@@ -177,24 +190,24 @@ fn send_pieces(
 /// The clip has a new name on the disk: its link stays with it.
 pub fn renamed(from: &Path, to: &Path) -> io::Result<()> {
     let _lists = LISTS.lock().unwrap();
-    let mut all = links();
+    let mut all = read_list(&links_path())?;
     let Some(link) = all.iter_mut().find(|l| l.clip == from) else { return Ok(()) };
     link.clip = to.into();
-    keep_links(&all)
+    write_list(&links_path(), &all)
 }
 
 /// Writes down that a clip must go offline. The order survives a cut in the
 /// connection, or the end of Replik.
 pub fn plan_withdrawal(link: &Link) -> io::Result<()> {
     let _lists = LISTS.lock().unwrap();
-    let mut orders = leaving();
+    let mut orders = read_list(&leaving_path())?;
     if orders.iter().all(|l| l.id != link.id) {
         orders.push(link.clone());
     }
-    fs::write(leaving_path(), links::write_links(&orders))?;
-    let mut all = links();
+    write_list(&leaving_path(), &orders)?;
+    let mut all = read_list(&links_path())?;
     all.retain(|l| l.id != link.id);
-    keep_links(&all)
+    write_list(&links_path(), &all)
 }
 
 /// Takes offline all the clips that must be. Those that resist stay on the list.
@@ -206,9 +219,9 @@ pub fn withdraw_planned(code: &str) -> io::Result<()> {
             // Gone, now or before.
             _ => {
                 let _lists = LISTS.lock().unwrap();
-                let mut orders = leaving();
+                let mut orders = read_list(&leaving_path())?;
                 orders.retain(|l| l.id != link.id);
-                fs::write(leaving_path(), links::write_links(&orders))?;
+                write_list(&leaving_path(), &orders)?;
             }
         }
     }

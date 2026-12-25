@@ -19,6 +19,67 @@ pub struct Item {
     /// Sent by a friend.
     pub received: bool,
     pub modified: SystemTime,
+    /// What a search looks into, prepared once.
+    words: String,
+}
+
+/// How the clips are arranged.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Sort {
+    Date,
+    Game,
+    Size,
+}
+
+/// Lower case, without accents nor apostrophes, so that "evenement" finds
+/// "Événement" and "garrys" finds "Garry's Mod".
+fn plain(text: &str) -> String {
+    let simple = |c: char| match c {
+        'à' | 'â' | 'ä' | 'á' | 'ã' | 'å' => 'a',
+        'é' | 'è' | 'ê' | 'ë' => 'e',
+        'î' | 'ï' | 'í' | 'ì' => 'i',
+        'ô' | 'ö' | 'ó' | 'ò' | 'õ' => 'o',
+        'ù' | 'û' | 'ü' | 'ú' => 'u',
+        'ç' => 'c',
+        'ñ' => 'n',
+        '\u{a0}' => ' ',
+        c => c,
+    };
+    text.chars().filter(|c| !matches!(c, '\'' | '’')).flat_map(char::to_lowercase).map(simple).collect()
+}
+
+/// The words typed by the user, ready to be compared with the clips.
+pub struct Search(Vec<String>);
+
+impl Search {
+    pub fn new(text: &str) -> Self {
+        Self(plain(text).split_whitespace().map(str::to_string).collect())
+    }
+
+    /// Every word must be there, in any order.
+    pub fn finds(&self, item: &Item) -> bool {
+        self.0.iter().all(|word| item.words.contains(word.as_str()))
+    }
+}
+
+impl Item {
+    /// Title, game, its initials ("lol", "cs2") and the date in two forms.
+    fn prepare(mut self) -> Self {
+        let letters = self.game.split(|c: char| !c.is_alphanumeric()).filter_map(|w| w.chars().next());
+        let initials: String = letters.collect();
+        let [year, month, day, ..] = self.date;
+        let name = MONTHS[(month - 1).clamp(0, 11) as usize];
+        let more = [(self.cut, "coupé"), (self.received, "reçu")].iter().filter(|m| m.0).map(|m| m.1).collect::<Vec<_>>().join(" ");
+        let words = format!("{} {} {initials} {day} {name} {year} {day:02}/{month:02}/{year} {more}", self.title, self.game);
+        self.words = plain(&words);
+        self
+    }
+
+    /// The same clip, under another name.
+    pub fn renamed(&mut self, path: PathBuf, title: &str) {
+        (self.path, self.title) = (path, title.to_string());
+        *self = self.clone().prepare();
+    }
 }
 
 const CUT: &str = " coupé";
@@ -54,11 +115,12 @@ fn near(day: [i64; 3], today: [i64; 3]) -> Option<&'static str> {
     }
 }
 
+const MONTHS: [&str; 12] = [
+    "Janvier", "Février", "Mars", "Avril", "Mai", "Juin", "Juillet", "Août", "Septembre", "Octobre", "Novembre", "Décembre",
+];
+
 /// The days that go together under one heading.
 fn period(day: [i64; 3], today: [i64; 3]) -> String {
-    const MONTHS: [&str; 12] = [
-        "Janvier", "Février", "Mars", "Avril", "Mai", "Juin", "Juillet", "Août", "Septembre", "Octobre", "Novembre", "Décembre",
-    ];
     match near(day, today) {
         Some(name) => name.into(),
         None if (2..7).contains(&(days(today) - days(day))) => "Ces 7 derniers jours".into(),
@@ -86,7 +148,7 @@ impl Filter {
 }
 
 fn same(a: &str, b: &str) -> bool {
-    a.to_lowercase() == b.to_lowercase()
+    a == b || a.to_lowercase() == b.to_lowercase()
 }
 
 /// Each game with its number of clips, in alphabetical order.
@@ -102,27 +164,50 @@ pub fn games(items: &[Item]) -> Vec<(String, usize)> {
     out
 }
 
+/// "850 Mo", "1,2 Go".
+pub fn size(bytes: u64) -> String {
+    match bytes as f64 / 1e6 {
+        mega if mega < 999.5 => format!("{:.0} Mo", mega.ceil()),
+        mega => format!("{:.1} Go", mega / 1000.0).replace('.', ","),
+    }
+}
+
 /// Headings with the places of their clips in `items`, which starts with the
-/// most recent one. The game played last comes first.
+/// most recent one. The game played last comes first. By size, there is only
+/// one heading, which tells the whole. `reverse`: the other way round.
 pub fn arrange(
     items: &[Item],
     keep: impl Fn(&Item) -> bool,
-    by_game: bool,
-    oldest: bool,
+    sort: Sort,
+    reverse: bool,
     today: [i64; 3],
 ) -> Vec<(String, Vec<usize>)> {
+    if sort == Sort::Size {
+        let mut clips: Vec<usize> = (0..items.len()).filter(|i| keep(&items[*i])).collect();
+        clips.sort_by_key(|i| std::cmp::Reverse(items[*i].bytes));
+        if reverse {
+            clips.reverse();
+        }
+        let whole = clips.iter().map(|i| items[*i].bytes).sum();
+        return if clips.is_empty() { Vec::new() } else { vec![(format!("{} en tout", size(whole)), clips)] };
+    }
     let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
     for (i, item) in items.iter().enumerate().filter(|(_, item)| keep(item)) {
         let [year, month, day, ..] = item.date;
-        let name = if by_game { item.game.clone() } else { period([year, month, day], today) };
-        match groups.iter_mut().find(|(n, _)| same(n, &name)) {
+        let name = if sort == Sort::Game { item.game.clone() } else { period([year, month, day], today) };
+        // By date, only the last heading can go on.
+        let group = match sort {
+            Sort::Game => groups.iter_mut().find(|(n, _)| same(n, &name)),
+            _ => groups.last_mut().filter(|(n, _)| *n == name),
+        };
+        match group {
             Some((_, clips)) => clips.push(i),
             None => groups.push((name, vec![i])),
         }
     }
-    if oldest {
+    if reverse {
         groups.iter_mut().for_each(|(_, clips)| clips.reverse());
-        if !by_game {
+        if sort == Sort::Date {
             groups.reverse();
         }
     }
@@ -166,7 +251,9 @@ fn read(path: PathBuf, inside: bool, local: impl Fn(SystemTime) -> [i64; 6]) -> 
         bytes: about.len(),
         modified,
         path,
-    })
+        words: String::new(),
+    }
+    .prepare())
 }
 
 /// The date at the end of this name, as it is written, or nothing.
@@ -216,13 +303,25 @@ pub fn titled(item: &Item, title: &str) -> PathBuf {
 pub struct Favorites {
     folder: PathBuf,
     clips: std::collections::HashSet<PathBuf>,
+    /// The list could not be read: writing it now would erase it.
+    unread: bool,
 }
 
 impl Favorites {
     pub fn load(folder: &Path) -> Self {
-        let text = std::fs::read_to_string(folder.join(FAVORITES)).unwrap_or_default();
-        let clips = text.lines().filter(|l| !l.is_empty()).map(|l| folder.join(l)).collect();
-        Self { folder: folder.into(), clips }
+        let read = std::fs::read_to_string(folder.join(FAVORITES));
+        // An unplugged disk is not the same as a list that does not exist yet.
+        let unread = read.as_ref().is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound || !folder.is_dir());
+        let clips = read.unwrap_or_default().lines().filter(|l| !l.is_empty()).map(|l| folder.join(l)).collect();
+        Self { folder: folder.into(), clips, unread }
+    }
+
+    /// Tries again to read a list that was out of reach.
+    pub fn settle(&mut self) -> std::io::Result<()> {
+        if self.unread {
+            *self = Self::load(&self.folder);
+        }
+        if self.unread { Err(std::io::Error::other("la liste des favoris est illisible")) } else { Ok(()) }
     }
 
     pub fn has(&self, clip: &Path) -> bool {
@@ -230,11 +329,13 @@ impl Favorites {
     }
 
     pub fn set(&mut self, clip: &Path, on: bool) -> std::io::Result<()> {
+        self.settle()?;
         let changed = if on { self.clips.insert(clip.into()) } else { self.clips.remove(clip) };
         if changed { self.save() } else { Ok(()) }
     }
 
     pub fn renamed(&mut self, from: &Path, to: &Path) -> std::io::Result<()> {
+        self.settle()?;
         if !self.clips.remove(from) {
             return Ok(());
         }
@@ -374,6 +475,7 @@ mod tests {
             cut: false,
             received,
             modified: SystemTime::UNIX_EPOCH,
+            words: String::new(),
         };
         let clips = [
             item("Rust", [2027, 1, 2], false),
@@ -383,18 +485,18 @@ mod tests {
             item("LoL", [2025, 12, 3], false),
         ];
         let today = [2027, 1, 2];
-        let show = |filter: &Filter, by_game, oldest| {
-            let groups = arrange(&clips, |c| filter.keeps(c), by_game, oldest, today);
+        let show = |filter: &Filter, sort, oldest| {
+            let groups = arrange(&clips, |c| filter.keeps(c), sort, oldest, today);
             groups.iter().map(|(n, c)| format!("{n} {c:?}")).collect::<Vec<_>>().join(", ")
         };
         assert_eq!(
-            show(&Filter::All, false, false),
+            show(&Filter::All, Sort::Date, false),
             "Aujourd'hui [0], Hier [1], Ces 7 derniers jours [2], Décembre 2026 [3], Décembre 2025 [4]"
         );
-        assert_eq!(show(&Filter::All, true, false), "Rust [0, 2], LoL [1, 3, 4]");
-        assert_eq!(show(&Filter::All, true, true), "Rust [2, 0], LoL [4, 3, 1]");
-        assert_eq!(show(&Filter::Game("lol".into()), false, true), "Décembre 2025 [4], Décembre 2026 [3], Hier [1]");
-        assert_eq!(show(&Filter::Received, false, false), "Ces 7 derniers jours [2]");
+        assert_eq!(show(&Filter::All, Sort::Game, false), "Rust [0, 2], LoL [1, 3, 4]");
+        assert_eq!(show(&Filter::All, Sort::Game, true), "Rust [2, 0], LoL [4, 3, 1]");
+        assert_eq!(show(&Filter::Game("lol".into()), Sort::Date, true), "Décembre 2025 [4], Décembre 2026 [3], Hier [1]");
+        assert_eq!(show(&Filter::Received, Sort::Date, false), "Ces 7 derniers jours [2]");
         assert_eq!(games(&clips), [("LoL".to_string(), 3), ("Rust".to_string(), 2)]);
     }
 
@@ -449,6 +551,44 @@ mod tests {
         let moved = root.with_extension("ailleurs");
         std::fs::rename(&root, &moved).unwrap();
         assert!(Favorites::load(&moved).has(&moved.join("LoL/c.mp4")));
+        // The disk of the clips comes back after the window was opened.
+        let away = moved.with_extension("debranche");
+        std::fs::rename(&moved, &away).unwrap();
+        let mut list = Favorites::load(&moved);
+        assert!(list.set(&moved.join("x.mp4"), true).is_err());
+        std::fs::rename(&away, &moved).unwrap();
+        list.set(&moved.join("x.mp4"), true).unwrap();
+        assert!(["x.mp4", "LoL/c.mp4"].iter().all(|c| Favorites::load(&moved).has(&moved.join(c))));
         std::fs::remove_dir_all(&moved).unwrap();
+    }
+
+    fn clip(game: &str, title: &str, bytes: u64) -> Item {
+        let modified = SystemTime::UNIX_EPOCH;
+        let (game, title, date) = (game.to_string(), title.to_string(), [2026, 12, 24, 0, 0, 0]);
+        Item { path: PathBuf::new(), game, title, date, seconds: None, bytes, cut: true, received: false, modified, words: String::new() }.prepare()
+    }
+
+    #[test]
+    fn a_search_forgives_accents_and_knows_initials() {
+        let item = clip("League of Legends", "L'Événement raté", 1);
+        for text in ["", "evenement", "RATE", "lol", "legends rate", "24 dec", "décembre 2026", "24/12", "coupe", "  l’évén "] {
+            assert!(Search::new(text).finds(&item), "{text}");
+        }
+        assert!(["rust", "lol rust", "reçu", "2025"].iter().all(|t| !Search::new(t).finds(&item)));
+        assert!(Search::new("garrys").finds(&clip("Garry's Mod", "", 1)));
+        assert!(Search::new("cs2").finds(&clip("Counter-Strike 2", "", 1)));
+        let mut item = item;
+        item.renamed("x".into(), "Penta");
+        assert!(Search::new("penta lol").finds(&item) && !Search::new("rate").finds(&item));
+    }
+
+    #[test]
+    fn the_heaviest_clips_come_first() {
+        let clips = [clip("a", "", 5_000_000), clip("b", "", 900_000_000), clip("c", "", 400_000_000)];
+        let show = |reverse| arrange(&clips, |_| true, Sort::Size, reverse, [2027, 1, 1]);
+        assert_eq!(show(false), [("1,3 Go en tout".to_string(), vec![1, 2, 0])]);
+        assert_eq!(show(true)[0].1, [0, 2, 1]);
+        assert_eq!(arrange(&clips, |_| false, Sort::Size, false, [2027, 1, 1]), []);
+        assert_eq!([1, 850_000_000, 999_900_000].map(size), ["1 Mo", "850 Mo", "1,0 Go"]);
     }
 }

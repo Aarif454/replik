@@ -12,7 +12,7 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Security::Cryptography::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::Registry::*;
-use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, Interface, PCWSTR, w};
 
@@ -96,6 +96,7 @@ pub fn register() {
     set(&format!("{classes}\\DefaultIcon"), None, &format!("{shown},0"));
     set(&format!("{classes}\\shell\\open\\command"), None, &format!("\"{shown}\" --lien \"%1\""));
     let key = uninstall_key();
+    let before = version_before(&key);
     set(&key, Some("DisplayName"), "Replik");
     set(&key, Some("DisplayVersion"), env!("CARGO_PKG_VERSION"));
     set(&key, Some("Publisher"), "Replik");
@@ -105,6 +106,32 @@ pub fn register() {
     if !shortcut().exists() {
         // On a thread of its own: it needs another kind of COM than the recorder.
         let _ = std::thread::spawn(move || unsafe { make_shortcut(&exe).is_ok() }).join();
+    }
+    if before != env!("CARGO_PKG_VERSION") {
+        // Not worth a wait at the start.
+        std::thread::spawn(refresh_icon);
+    }
+}
+
+/// The version that was here at the last start.
+fn version_before(key: &str) -> String {
+    let mut text = [0u16; 32];
+    let mut bytes = size_of_val(&text) as u32;
+    let to = Some(text.as_mut_ptr() as *mut c_void);
+    let _ = unsafe { RegGetValueW(HKEY_CURRENT_USER, &HSTRING::from(key), w!("DisplayVersion"), RRF_RT_REG_SZ, None, to, Some(&mut bytes)) };
+    let length = text.iter().position(|c| *c == 0).unwrap_or(text.len());
+    String::from_utf16_lossy(&text[..length])
+}
+
+/// Windows keeps the icons it has seen, and would show the old one until the
+/// computer starts again.
+fn refresh_icon() {
+    unsafe {
+        for file in [installed_exe(), shortcut()] {
+            let file = HSTRING::from(file.as_path());
+            SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW | SHCNF_FLUSH, Some(file.as_ptr() as _), None);
+        }
+        SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_FLUSH, None, None);
     }
 }
 

@@ -161,17 +161,22 @@ async function commencer(requete, env) {
   return json({ id, morceau: MORCEAU });
 }
 
+/** Quelques reprises sont normales, pas des envois sans fin : chacun compte chez Cloudflare. */
+async function essayer(env, clip) {
+  const possibles = 2 * Math.ceil(clip.taille / MORCEAU) + 10;
+  const essai = await env.BASE.prepare("UPDATE clips SET essais = essais + 1 WHERE id = ? AND essais < ?")
+    .bind(clip.id, possibles)
+    .run();
+  if (essai.meta.changes !== 1) throw new Refus(429, "trop d'essais pour ce clip");
+}
+
 async function recevoirMorceau(requete, env, id, numero) {
   const clip = await envoiDe(env, await auteur(requete, env), id);
   const total = Math.ceil(clip.taille / MORCEAU);
   if (numero < 1 || numero > total) throw new Refus(400, "morceau inconnu");
   const attendu = numero < total ? MORCEAU : clip.taille - MORCEAU * (total - 1);
   if (Number(requete.headers.get("content-length")) !== attendu) throw new Refus(400, "taille du morceau incorrecte");
-  // Quelques reprises sont normales, pas un envoi sans fin.
-  const essai = await env.BASE.prepare("UPDATE clips SET essais = essais + 1 WHERE id = ? AND essais < ?")
-    .bind(id, 2 * total + 10)
-    .run();
-  if (essai.meta.changes !== 1) throw new Refus(429, "trop d'essais pour ce clip");
+  await essayer(env, clip);
   const recu = await env.CLIPS.resumeMultipartUpload(fichier(id), clip.envoi).uploadPart(numero, requete.body);
   return json({ marque: recu.etag });
 }
@@ -180,6 +185,7 @@ async function recevoirImage(requete, env, id) {
   const clip = await envoiDe(env, await auteur(requete, env), id);
   const octets = Number(requete.headers.get("content-length"));
   if (!(octets > 0 && octets <= IMAGE_MAX)) throw new Refus(413, "image trop lourde");
+  await essayer(env, clip);
   await env.CLIPS.put(vignette(clip.id), requete.body, { httpMetadata: { contentType: "image/jpeg" } });
   const garde = await env.BASE.prepare("UPDATE clips SET image = 1 WHERE id = ?").bind(id).run();
   // Le clip a été retiré entre-temps : plus personne n'effacerait son image.
@@ -193,6 +199,7 @@ async function terminer(requete, env, id) {
   if (!Array.isArray(marques) || marques.length !== Math.ceil(clip.taille / MORCEAU)) {
     throw new Refus(400, "il manque des morceaux");
   }
+  await essayer(env, clip);
   const morceaux = marques.map((etag, i) => ({ partNumber: i + 1, etag: String(etag) }));
   let objet;
   try {

@@ -88,10 +88,15 @@ impl Ring {
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        write_wrapped(&mut self.file, self.capacity, self.written, &self.pending)?;
+        let result = write_wrapped(&mut self.file, self.capacity, self.written, &self.pending);
         self.written += self.pending.len() as u64;
         self.pending.clear();
-        Ok(())
+        if result.is_err() {
+            // The disk is full, for instance. Better to lose these minutes than
+            // to keep everything in memory, or to believe that they are there.
+            self.index.clear();
+        }
+        result
     }
 
     /// Freezes the current index. The packets stay readable until the file
@@ -154,6 +159,23 @@ mod tests {
             assert_eq!(data.len(), 5000 + p.time as usize);
             assert!(data.iter().all(|b| *b == (p.time % 251) as u8), "packet {}", p.time);
         }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_full_disk_does_not_fill_the_memory() {
+        let mut ring = Ring::create(&temp("full"), 1 << 24, i64::MAX / 2).unwrap();
+        let good = std::mem::replace(&mut ring.file, OpenOptions::new().write(true).open("/dev/full").unwrap());
+        let failures = (0..1000).filter(|i| ring.push(0, true, *i, &[7; 10_000]).is_err()).count();
+        assert!(failures > 10 && ring.pending.capacity() <= FLUSH_AT * 2 && ring.index.len() < 100);
+        // There is room again.
+        ring.file = good;
+        ring.flush().unwrap();
+        ring.push(0, true, 2000, &[1, 2, 3]).unwrap();
+        let snap = ring.snapshot().unwrap();
+        let mut data = Vec::new();
+        snap.read(snap.packets.last().unwrap(), &mut data).unwrap();
+        assert_eq!(data, [1, 2, 3]);
     }
 
     #[test]

@@ -27,7 +27,7 @@ use crate::video::{self, Stats};
 use crate::settings::{self, App, Settings};
 use crate::system::data_folder;
 use crate::tray::{self, Tray};
-use crate::{audio, chime, game, install, log, system};
+use crate::{audio, chime, game, install, log, system, toast};
 
 struct Options {
     settings: Settings,
@@ -210,6 +210,7 @@ impl Recording {
         let shown = path.display().to_string();
         let sound = s.chime.then(|| (!s.chime_name.is_empty(), s.chime_volume));
         let writing = self.busy.clone();
+        let message = s.toast.then_some(self.game.window.0 as isize);
         let done = move |result: std::io::Result<clip::Saved>| {
             let _writing = writing;
             match result {
@@ -219,8 +220,16 @@ impl Recording {
                     if let Some((chosen, volume)) = sound {
                         chime::play(chosen, volume);
                     }
+                    if let Some(near) = message {
+                        toast::show("Clip enregistré", true, near);
+                    }
                 }
-                Err(e) => log!("clip impossible : {e}"),
+                Err(e) => {
+                    log!("clip impossible : {e}");
+                    if let Some(near) = message {
+                        toast::show("Clip non enregistré", false, near);
+                    }
+                }
             }
         };
         let message = Message::Save { seconds: s.seconds, until: now() - epoch, path, done: Box::new(done) };
@@ -522,6 +531,7 @@ fn record(mut o: Options, mut watch: Option<Watch>) -> Result<()> {
     let mut upkeep = (watch.is_some() && install::installed()).then(Upkeep::new);
 
     let mut recording: Option<Recording> = None;
+    let mut pressed: Option<Instant> = None;
     let mut shown: Option<Option<(String, String)>> = None;
     let (mut checked, mut reported) = (Instant::now(), Instant::now());
     let (mut clipped, mut encoded) = (false, 0);
@@ -557,7 +567,9 @@ fn record(mut o: Options, mut watch: Option<Watch>) -> Result<()> {
             },
             None => {}
         }
-        if PRESSED.replace(false) {
+        // Clips are named by the second, and nobody wants the same one twice.
+        if PRESSED.replace(false) && pressed.is_none_or(|p| p.elapsed() > Duration::from_millis(1100)) {
+            pressed = Some(Instant::now());
             match &recording {
                 Some(r) => r.save(&o.settings, epoch),
                 None => log!("aucun jeu en cours : rien a clipper"),

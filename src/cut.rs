@@ -145,7 +145,8 @@ fn track(b: &[u8]) -> Option<Stored> {
     if header.first() != Some(&1) || inside(samples, &[b"ctts"]).is_some() {
         return None;
     }
-    let timescale = u32_at(header, 20)?;
+    // Nothing could be placed in time without it.
+    let timescale = u32_at(header, 20).filter(|t| *t > 0)?;
 
     let sizes = inside(samples, &[b"stsz"])?;
     if u32_at(sizes, 4)? != 0 {
@@ -178,7 +179,7 @@ fn track(b: &[u8]) -> Option<Stored> {
             at += *size as u64;
         }
     }
-    if data.len() != kept.len() || kept.is_empty() {
+    if data.len() != kept.len() || kept.iter().all(|s| s.duration == 0) {
         return None;
     }
 
@@ -226,6 +227,15 @@ pub fn read(file: &mut File) -> io::Result<Vec<Stored>> {
     // The last one may be the first sound listed again: see `mp4::layout`.
     if tracks.len() > 3 && tracks[tracks.len() - 1].data == tracks[1].data {
         tracks.pop();
+    }
+    // The clip of a friend may lie about where its data is.
+    let size = file.metadata()?.len();
+    let inside = |(data, sample): (&Data, &Sample)| match data {
+        Data::At(at) => at.checked_add(sample.size as u64).is_some_and(|end| end <= size),
+        Data::New(_) => true,
+    };
+    if !tracks.iter().all(|t| t.data.iter().zip(&t.track.samples).all(inside)) {
+        return Err(unknown());
     }
     match tracks.first().map(|t| &t.track.codec) {
         Some(Codec::H264 { .. }) => Ok(tracks),
@@ -496,6 +506,29 @@ mod tests {
         assert!(!cut(&from, &to, 3.0, 7.5, |_, _| Err(io::ErrorKind::Other.into())).unwrap());
         assert_eq!(numbers(&to)[0], (120..450).collect::<Vec<_>>());
         [from, to].iter().for_each(|p| fs::remove_file(p).unwrap());
+    }
+
+    #[test]
+    fn a_damaged_clip_never_breaks_anything() {
+        let (path, to) = (temp("damaged"), temp("damaged-cut"));
+        sample_clip(&path);
+        let good = fs::read(&path).unwrap();
+        let end = good.windows(4).position(|w| w == b"mdat").unwrap();
+        // Every place was tried once; one in thirteen is enough each time.
+        for at in (0..end).step_by(13) {
+            for value in [0, 1, 0x7F, 0xFF] {
+                let mut bad = good.clone();
+                bad[at] = value;
+                fs::write(&path, bad).unwrap();
+                let Ok(tracks) = read(&mut File::open(&path).unwrap()) else { continue };
+                let seconds = length(&path).unwrap();
+                assert!(seconds.is_finite() && seconds >= 0.0, "{at} {value}");
+                if at % 7 == 0 {
+                    let _ = write(File::open(&path).unwrap(), &to, &tracks);
+                }
+            }
+        }
+        let _ = (fs::remove_file(&path), fs::remove_file(&to));
     }
 
     #[test]

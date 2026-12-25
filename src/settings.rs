@@ -3,6 +3,8 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::library::Sort;
+
 pub const SECONDS: std::ops::RangeInclusive<u32> = 15..=300;
 
 /// Without Nitro, with Nitro Basic, with Nitro (1000 for some accounts).
@@ -27,6 +29,8 @@ pub struct GameChoice {
     pub name: String,
     pub on: bool,
 }
+
+const SORTS: [(Sort, &str); 3] = [(Sort::Date, "date"), (Sort::Game, "jeu"), (Sort::Size, "taille")];
 
 /// Always offered, since that is where friends talk.
 pub const DISCORD: &str = "Discord";
@@ -56,7 +60,9 @@ pub struct Settings {
     pub chime_name: String,
     pub games: Vec<GameChoice>,
     /// How the window arranges the clips.
-    pub by_game: bool,
+    pub sort: Sort,
+    /// Shows a message on the screen once the clip is saved.
+    pub toast: bool,
 }
 
 impl Settings {
@@ -78,7 +84,8 @@ impl Settings {
             chime_volume: 50,
             chime_name: String::new(),
             games: Vec::new(),
-            by_game: false,
+            sort: Sort::Date,
+            toast: true,
         }
     }
 
@@ -114,9 +121,16 @@ impl Settings {
                 "taille_discord" => number(&mut s.discord, 5, 1000),
                 "code_de_partage" if value.bytes().all(|b| b.is_ascii_alphanumeric()) => s.code = value.into(),
                 "son_de_confirmation" => s.chime = value == "oui",
-                "volume_confirmation" => number(&mut s.chime_volume, 0, 100),
+                "volume_son_clip" => number(&mut s.chime_volume, 0, 100),
+                // Until 0.4.1, the same slider was louder. 50 was the default.
+                "volume_confirmation" => {
+                    let mut old = 50;
+                    number(&mut old, 0, 100);
+                    s.chime_volume = if old == 50 { 50 } else { (old * 5 / 4).min(100) };
+                }
                 "son_choisi" => s.chime_name = value.into(),
-                "trier_par_jeu" => s.by_game = value == "oui",
+                "message_a_l_ecran" => s.toast = value == "oui",
+                "tri" => s.sort = SORTS.iter().find(|n| n.1 == value).map_or(s.sort, |n| n.0),
                 "jeu" => {
                     if let Some((on, name)) = value.split_once(' ') {
                         s.games.retain(|g| !g.name.eq_ignore_ascii_case(name));
@@ -140,7 +154,7 @@ impl Settings {
         format!(
             "duree = {}\ntouche = {}\ndossier = {}\nvolume_jeu = {}\nmicro = {}\nvolume_micro = {}\n\
              hauteur = {}\ndebit = {}\nimages_par_seconde = {}\ntaille_discord = {}\ncode_de_partage = {}\nson_de_confirmation = {}\n\
-             volume_confirmation = {}\nson_choisi = {}\ntrier_par_jeu = {}\n{apps}{games}",
+             volume_son_clip = {}\nson_choisi = {}\nmessage_a_l_ecran = {}\ntri = {}\n{apps}{games}",
             self.seconds,
             self.key,
             self.folder.display(),
@@ -155,7 +169,8 @@ impl Settings {
             yes(self.chime),
             self.chime_volume,
             self.chime_name,
-            yes(self.by_game),
+            yes(self.toast),
+            SORTS.iter().find(|n| n.0 == self.sort).map_or("", |n| n.1),
         )
     }
 
@@ -184,7 +199,8 @@ impl Settings {
             chime_volume: 0,
             chime_name: String::new(),
             games: Vec::new(),
-            by_game: false,
+            sort: Sort::Date,
+            toast: false,
             ..s.clone()
         };
         kept(self) == kept(other)
@@ -228,7 +244,8 @@ mod tests {
             chime_volume: 12,
             chime_name: "Mon son = à moi.mp3".into(),
             code: "AbC123".into(),
-            by_game: true,
+            sort: Sort::Size,
+            toast: false,
             games: vec![GameChoice { name: "Mon jeu".into(), on: true }, GameChoice { name: "vlc".into(), on: false }],
             apps: vec![
                 App { name: DISCORD.into(), on: false, volume: 80 },
@@ -245,12 +262,15 @@ mod tests {
         assert_eq!(Settings::parse("", "x".into()), d);
         assert_eq!(Settings::parse("duree = beaucoup\nn'importe quoi\ntouche=\ndossier =\napplication = oui\njeu = oui", "x".into()), d);
         assert_eq!(Settings::parse("duree = 99999", "x".into()).seconds, 300);
+        // The volume chosen before keeps its loudness, and the default moves.
+        let volume = |text: &str| Settings::parse(text, "x".into()).chime_volume;
+        assert_eq!(["volume_confirmation = 40", "volume_confirmation = 50", "volume_son_clip = 40"].map(volume), [50, 50, 40]);
     }
 
     #[test]
     fn only_some_changes_restart_the_recording() {
         let a = Settings::new("x".into());
-        assert!(a.records_like(&Settings { key: 1, discord: 50, chime: false, chime_volume: 3, chime_name: "b".into(), by_game: true, folder: "z".into(), ..a.clone() }));
+        assert!(a.records_like(&Settings { key: 1, discord: 50, chime: false, chime_volume: 3, chime_name: "b".into(), sort: Sort::Game, toast: false, folder: "z".into(), ..a.clone() }));
         assert!(!a.records_like(&Settings { seconds: 30, ..a.clone() }));
         assert!(!a.records_like(&Settings { mic: false, ..a.clone() }));
     }

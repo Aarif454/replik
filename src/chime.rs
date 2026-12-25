@@ -98,9 +98,10 @@ impl Sound {
     }
 }
 
-/// The ear hears proportions: half of the slider is a quarter of the wave.
+/// The ear hears proportions, hence the square. Even at its highest, the sound
+/// stays below the file, which is loud.
 fn strength(volume: u32) -> f32 {
-    (volume.min(100) as f32 / 100.0).powi(2)
+    (volume.min(100) as f32 / 100.0 * 0.8).powi(2)
 }
 
 #[cfg(windows)]
@@ -194,6 +195,7 @@ mod tests {
 
     #[test]
     fn the_middle_of_the_slider_is_quiet() {
-        assert_eq!([0, 50, 100, 400].map(strength), [0.0, 0.25, 1.0, 1.0]);
+        let percents = [0, 50, 100, 400].map(|v| (strength(v) * 100.0).round() as u32);
+        assert_eq!(percents, [0, 16, 64, 64]);
     }
 }

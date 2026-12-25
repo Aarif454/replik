@@ -15,6 +15,7 @@ mod ring;
 mod settings;
 mod share;
 mod timeline;
+mod toast;
 
 #[cfg(windows)]
 mod app;
