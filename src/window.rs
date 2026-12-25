@@ -90,6 +90,10 @@ pub fn run() {
     }
 }
 
+fn written(path: &Path) -> Option<std::time::SystemTime> {
+    path.metadata().and_then(|m| m.modified()).ok()
+}
+
 fn dress(ctx: &Context) {
     let mut fonts = FontDefinitions::default();
     let base = fonts.families[&FontFamily::Proportional].clone();
@@ -282,6 +286,8 @@ struct Window {
     notice: Option<(String, Instant)>,
     picture: Option<String>,
     frames: u32,
+    /// This program on the disk: an update changes it.
+    exe: (PathBuf, Option<std::time::SystemTime>),
 }
 
 /// What the window asks to the thread that lists the clips.
@@ -413,6 +419,11 @@ impl Window {
             notice: None,
             picture,
             frames: 0,
+            exe: {
+                let exe = std::env::current_exe().unwrap_or_default();
+                let stamp = written(&exe);
+                (exe, stamp)
+            },
         }
     }
 
@@ -483,6 +494,7 @@ impl Window {
                 self.heard = crate::programs::heard();
                 self.open = crate::game::open_programs();
             }
+            self.follow_update(ctx);
             let now = cloud::now();
             self.links.retain(|l| l.expires > now);
             if Instant::now() >= self.retry && !self.settings.code.is_empty() {
@@ -498,6 +510,20 @@ impl Window {
             }
         }
         ctx.request_repaint_after(Duration::from_secs(1));
+    }
+
+    /// Opens again in the version that was just installed, once nothing is going on.
+    fn follow_update(&mut self, ctx: &Context) {
+        let now = written(&self.exe.0);
+        let typing = self.naming.is_some() || !self.typed_code.is_empty() || !self.typed_name.is_empty();
+        let busy = typing || self.sharing.is_some() || self.fetching.is_some() || self.editor.is_some() || self.asked;
+        if now.is_none() || now == self.exe.1 || busy || self.settings != self.saved {
+            return;
+        }
+        self.exe.1 = now;
+        if system::start_self(Some("--fenetre-suite")) {
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+        }
     }
 
     fn follow_sharing(&mut self, ctx: &Context) {

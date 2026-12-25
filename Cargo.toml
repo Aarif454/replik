@@ -1,6 +1,6 @@
 [package]
 name = "replik"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2024"
 description = "Enregistreur de clips de jeu, léger et sans réseau social"
 publish = false

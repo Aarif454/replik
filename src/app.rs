@@ -339,6 +339,16 @@ pub fn run() -> Result<()> {
             crate::window::run();
             Ok(())
         }
+        Some("--fenetre-suite") => {
+            // The window of the previous version is closing.
+            let asked = Instant::now();
+            while system::open_window().is_some() && asked.elapsed() < Duration::from_secs(10) {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            std::thread::sleep(Duration::from_millis(200));
+            crate::window::run();
+            Ok(())
+        }
         Some("--couper") => {
             let args: Vec<_> = std::env::args().skip(2).collect();
             if let [from, to, start, end] = &args[..]
@@ -450,18 +460,21 @@ struct Upkeep {
     exe: PathBuf,
     seen: Option<SystemTime>,
     next: Instant,
+    /// Waits between the first looks. The network may not be there yet when
+    /// Windows has just started.
+    waits: std::vec::IntoIter<u64>,
 }
 
 impl Upkeep {
     fn new() -> Self {
         let exe = std::env::current_exe().unwrap_or_default();
-        Self { seen: Watch::stamp(&exe), exe, next: Instant::now() + Duration::from_secs(30) }
+        Self { seen: Watch::stamp(&exe), exe, next: Instant::now() + Duration::from_secs(2), waits: vec![60, 600].into_iter() }
     }
 
     /// True once another version took the place of this one.
     fn replaced(&mut self) -> bool {
         if Instant::now() >= self.next {
-            self.next = Instant::now() + Duration::from_secs(4 * 3600);
+            self.next = Instant::now() + Duration::from_secs(self.waits.next().unwrap_or(4 * 3600));
             system::start_self(Some("--maj"));
         }
         let now = Watch::stamp(&self.exe);

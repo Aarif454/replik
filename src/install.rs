@@ -89,7 +89,7 @@ pub fn register() {
         // It may still point to an older copy, somewhere else.
         system::start_with_windows(Some(exe.clone()));
     }
-    let shown = exe.display();
+    let shown = exe.display().to_string();
     let classes = format!("Software\\Classes\\{}", protocol());
     set(&classes, None, "URL:Replik");
     set(&classes, Some("URL Protocol"), "");
@@ -103,7 +103,8 @@ pub fn register() {
     set(&key, Some("InstallLocation"), &home().display().to_string());
     set(&key, Some("UninstallString"), &format!("\"{shown}\" --desinstaller"));
     if !shortcut().exists() {
-        let _ = unsafe { make_shortcut(&exe) };
+        // On a thread of its own: it needs another kind of COM than the recorder.
+        let _ = std::thread::spawn(move || unsafe { make_shortcut(&exe).is_ok() }).join();
     }
 }
 
