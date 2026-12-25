@@ -51,6 +51,9 @@ pub struct Settings {
     pub code: String,
     /// Plays a sound once the clip is saved.
     pub chime: bool,
+    pub chime_volume: u32,
+    /// Name of the user's own sound, or nothing for the one of Replik.
+    pub chime_name: String,
     pub games: Vec<GameChoice>,
     /// How the window arranges the clips.
     pub by_game: bool,
@@ -72,6 +75,8 @@ impl Settings {
             discord: DISCORD_SIZES[0],
             code: String::new(),
             chime: true,
+            chime_volume: 50,
+            chime_name: String::new(),
             games: Vec::new(),
             by_game: false,
         }
@@ -109,6 +114,8 @@ impl Settings {
                 "taille_discord" => number(&mut s.discord, 5, 1000),
                 "code_de_partage" if value.bytes().all(|b| b.is_ascii_alphanumeric()) => s.code = value.into(),
                 "son_de_confirmation" => s.chime = value == "oui",
+                "volume_confirmation" => number(&mut s.chime_volume, 0, 100),
+                "son_choisi" => s.chime_name = value.into(),
                 "trier_par_jeu" => s.by_game = value == "oui",
                 "jeu" => {
                     if let Some((on, name)) = value.split_once(' ') {
@@ -132,7 +139,8 @@ impl Settings {
         let games: String = self.games.iter().map(|g| format!("jeu = {} {}\n", yes(g.on), g.name)).collect();
         format!(
             "duree = {}\ntouche = {}\ndossier = {}\nvolume_jeu = {}\nmicro = {}\nvolume_micro = {}\n\
-             hauteur = {}\ndebit = {}\nimages_par_seconde = {}\ntaille_discord = {}\ncode_de_partage = {}\nson_de_confirmation = {}\ntrier_par_jeu = {}\n{apps}{games}",
+             hauteur = {}\ndebit = {}\nimages_par_seconde = {}\ntaille_discord = {}\ncode_de_partage = {}\nson_de_confirmation = {}\n\
+             volume_confirmation = {}\nson_choisi = {}\ntrier_par_jeu = {}\n{apps}{games}",
             self.seconds,
             self.key,
             self.folder.display(),
@@ -145,6 +153,8 @@ impl Settings {
             self.discord,
             self.code,
             yes(self.chime),
+            self.chime_volume,
+            self.chime_name,
             yes(self.by_game),
         )
     }
@@ -171,6 +181,8 @@ impl Settings {
             discord: 0,
             code: String::new(),
             chime: false,
+            chime_volume: 0,
+            chime_name: String::new(),
             games: Vec::new(),
             by_game: false,
             ..s.clone()
@@ -213,6 +225,8 @@ mod tests {
             folder: "D:\\Mes clips = été".into(),
             mic: false,
             chime: false,
+            chime_volume: 12,
+            chime_name: "Mon son = à moi.mp3".into(),
             code: "AbC123".into(),
             by_game: true,
             games: vec![GameChoice { name: "Mon jeu".into(), on: true }, GameChoice { name: "vlc".into(), on: false }],
@@ -236,7 +250,7 @@ mod tests {
     #[test]
     fn only_some_changes_restart_the_recording() {
         let a = Settings::new("x".into());
-        assert!(a.records_like(&Settings { key: 1, discord: 50, chime: false, by_game: true, folder: "z".into(), ..a.clone() }));
+        assert!(a.records_like(&Settings { key: 1, discord: 50, chime: false, chime_volume: 3, chime_name: "b".into(), by_game: true, folder: "z".into(), ..a.clone() }));
         assert!(!a.records_like(&Settings { seconds: 30, ..a.clone() }));
         assert!(!a.records_like(&Settings { mic: false, ..a.clone() }));
     }

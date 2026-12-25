@@ -1,40 +1,69 @@
-//! The logo, drawn by code: a speech bubble (a "réplique") holding a play sign.
-//! Also used by build.rs for the icon of the executable.
+//! The logo, drawn by code: a play sign in the middle of a viewfinder. Also used
+//! by build.rs for the icon of the executable.
 
-/// Straight RGBA pixels of a square image. Grey when Replik records nothing.
-pub fn draw(size: usize, active: bool) -> Vec<u8> {
-    const STEPS: usize = 4;
-    let color = if active { [255.0, 107.0, 74.0] } else { [150.0, 154.0, 160.0] };
+const CORAL: [f32; 3] = [255.0, 107.0, 74.0];
+const LIGHT: [f32; 3] = [241.0, 241.0, 243.0];
+const GREY: [f32; 3] = [150.0, 154.0, 160.0];
+const DARK: [f32; 3] = [28.0, 30.0, 33.0];
+
+/// Straight RGBA pixels of a square image. Without `tile`, the logo alone, for a
+/// dark background. With it, a dark square behind makes it readable anywhere.
+/// The play sign is grey when Replik records nothing.
+pub fn draw(size: usize, active: bool, tile: bool) -> Vec<u8> {
+    const STEPS: usize = 6;
+    // Next to the clock, thin lines would melt.
+    let small = size <= 32;
+    let scale = if !tile { 0.98 } else if small { 0.82 } else { 0.62 };
+    let line = if small { 0.13 } else { 0.095 };
+    let sign = if active { CORAL } else { GREY };
     let mut out = Vec::with_capacity(size * size * 4);
     for i in 0..size * size {
-        let (mut bubble, mut sign) = (0, 0);
+        let (mut sum, mut count) = ([0.0f32; 3], 0);
         for s in 0..STEPS * STEPS {
-            let at = |pixel: usize, step: usize| (pixel as f32 + (step as f32 + 0.5) / STEPS as f32) / size as f32;
+            let at = |pixel: usize, step: usize| (pixel as f32 + (step as f32 + 0.5) / STEPS as f32) / size as f32 - 0.5;
             let (x, y) = (at(i % size, s % STEPS), at(i / size, s / STEPS));
-            if inside_bubble(x, y) {
-                bubble += 1;
-                sign += inside_play(x, y) as usize;
-            }
+            let (u, v) = (x / scale, y / scale);
+            let color = if play(u, v) {
+                sign
+            } else if corners(u, v, line) {
+                LIGHT
+            } else if tile && rounded(x, y, 0.49, 0.22) {
+                DARK
+            } else {
+                continue;
+            };
+            sum.iter_mut().zip(color).for_each(|(a, b)| *a += b);
+            count += 1;
         }
-        let share = if bubble > 0 { sign as f32 / bubble as f32 } else { 0.0 };
-        out.extend(color.map(|c| (c + (255.0 - c) * share).round() as u8));
-        out.push((bubble * 255 / (STEPS * STEPS)) as u8);
+        out.extend(sum.map(|c| (c / count.max(1) as f32).round() as u8));
+        out.push((count * 255 / (STEPS * STEPS)) as u8);
     }
     out
 }
 
-fn inside_bubble(x: f32, y: f32) -> bool {
-    // Rounded body, then a tail at the bottom left.
-    let (half_w, half_h, r) = (0.46, 0.39, 0.2);
-    let (dx, dy) = ((x - 0.5).abs() - (half_w - r), (y - 0.43).abs() - (half_h - r));
-    let body = dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) <= r;
-    let tail = x >= 0.2 && y >= 0.7 && (x - 0.2) + (y - 0.7) * 0.95 <= 0.27;
-    body || tail
+/// A square around the origin, with round corners.
+fn rounded(x: f32, y: f32, half: f32, r: f32) -> bool {
+    let (dx, dy) = (x.abs() - (half - r), y.abs() - (half - r));
+    dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) <= r
 }
 
-fn inside_play(x: f32, y: f32) -> bool {
-    let (left, right, half) = (0.385, 0.68, 0.18);
-    x >= left && (y - 0.43).abs() <= half * (right - x) / (right - left)
+/// The edge of the square, cut in the middle of each side.
+fn corners(x: f32, y: f32, line: f32) -> bool {
+    let gap = 0.17;
+    x.abs() > gap && y.abs() > gap && rounded(x, y, 0.5, 0.15) && !rounded(x, y, 0.5 - line, 0.15 - line * 0.7)
+}
+
+/// A triangle whose corners are slightly round.
+fn play(x: f32, y: f32) -> bool {
+    let r = 0.045;
+    let (a, b, c) = ((-0.17 + r, -0.235 + r * 1.75), (0.25 - r * 2.0, 0.0), (-0.17 + r, 0.235 - r * 1.75));
+    let edge = |(x1, y1): (f32, f32), (x2, y2): (f32, f32)| {
+        let (dx, dy) = (x2 - x1, y2 - y1);
+        let t = (((x - x1) * dx + (y - y1) * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
+        ((x - x1 - t * dx).hypot(y - y1 - t * dy), (x - x1) * dy - (y - y1) * dx)
+    };
+    let edges = [edge(a, b), edge(b, c), edge(c, a)];
+    edges.iter().all(|e| e.1 <= 0.0) || edges.iter().any(|e| e.0 <= r)
 }
 
 #[cfg(test)]
@@ -43,8 +72,14 @@ mod tests {
 
     #[test]
     fn the_logo_fills_its_square_and_leaves_the_corners_empty() {
-        let image = draw(32, true);
-        let alpha = |x: usize, y: usize| image[(y * 32 + x) * 4 + 3];
-        assert_eq!((image.len(), alpha(0, 0), alpha(31, 31), alpha(16, 14)), (4096, 0, 0, 255));
+        for tile in [true, false] {
+            let image = draw(64, true, tile);
+            let pixel = |x: usize, y: usize| &image[(y * 64 + x) * 4..][..4];
+            assert_eq!(image.len(), 64 * 64 * 4);
+            assert_eq!(pixel(0, 0)[3], 0);
+            assert_eq!(pixel(32, 32), [255, 107, 74, 255]);
+            // Between two corners: the background.
+            assert_eq!(pixel(32, 3)[3] > 0, tile);
+        }
     }
 }

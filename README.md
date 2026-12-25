@@ -22,6 +22,9 @@ Découpe d'un clip avec aperçu, copie légère pour Discord, liens de partage v
 - `clip.rs` et `mp4.rs` : écriture du clip, sans ré-encodage.
 - `app.rs` et `tray.rs` : l'enregistreur, qui reste ouvert, et son icône.
 - `window.rs` : la fenêtre. C'est un processus à part, qui ne coûte rien une fois fermé.
+- `library.rs` : les clips du disque. Le titre donné par l'utilisateur est dans le nom du fichier (`Jeu – Titre date.mp4`) ; les favoris sont dans `favoris.txt`, à côté des clips.
+- `chime.rs` : le son de confirmation, celui de Replik (`chime.wav`) ou un fichier choisi, converti une fois en `son.wav`.
+- `logo.rs` : le logo, dessiné par le code à chaque taille.
 - `editor.rs`, `player.rs`, `cut.rs` et `recode.rs` : la découpe. Seules les images avant la prochaine image clé (2 s au plus) sont réencodées, le reste est copié. Les lecteurs de Windows ignorent les débuts cachés (`elst`), d'où ce choix.
 - `share.rs` : la copie pour Discord. Elle choisit la définition selon la durée et la taille permise, et ne garde que le son mélangé.
 - `links.rs`, `http.rs` et `cloud.rs` : les liens de partage. Tout ce qui vient d'une page web ou du service est vérifié dans `links.rs`.

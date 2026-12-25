@@ -94,7 +94,7 @@ pub fn title(path: &str, window: &str, shop: Option<String>) -> String {
 }
 
 /// Without what Windows refuses in the name of a file or of a folder.
-fn file_name(name: &str) -> String {
+pub fn file_name(name: &str) -> String {
     let kept = |c: &char| !c.is_control() && !"<>:\"/\\|?*®™©".contains(*c);
     let name: String = name.chars().filter(kept).take(60).collect();
     name.split_whitespace().collect::<Vec<_>>().join(" ").trim_end_matches(['.', ' ']).to_string()

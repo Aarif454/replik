@@ -8,6 +8,8 @@ use std::time::SystemTime;
 pub struct Item {
     pub path: PathBuf,
     pub game: String,
+    /// Given by the user, or empty.
+    pub title: String,
     /// Year, month, day, hour, minute, second: when it was recorded or, for the
     /// clip of a friend, when it arrived.
     pub date: [i64; 6],
@@ -20,6 +22,10 @@ pub struct Item {
 }
 
 const CUT: &str = " coupé";
+/// Between the game and the title, in the name of the file. Longer than a plain
+/// hyphen, which the names of games may have.
+const TITLE: &str = " – ";
+pub const LONGEST_TITLE: usize = 40;
 
 /// "gmod 2026-12-24 16-06-11" gives its last six numbers.
 fn date_in(name: &str) -> Option<[i64; 6]> {
@@ -70,7 +76,7 @@ pub enum Filter {
 }
 
 impl Filter {
-    fn keeps(&self, item: &Item) -> bool {
+    pub fn keeps(&self, item: &Item) -> bool {
         match self {
             Self::All => true,
             Self::Game(name) => same(name, &item.game),
@@ -98,9 +104,15 @@ pub fn games(items: &[Item]) -> Vec<(String, usize)> {
 
 /// Headings with the places of their clips in `items`, which starts with the
 /// most recent one. The game played last comes first.
-pub fn arrange(items: &[Item], filter: &Filter, by_game: bool, oldest: bool, today: [i64; 3]) -> Vec<(String, Vec<usize>)> {
+pub fn arrange(
+    items: &[Item],
+    keep: impl Fn(&Item) -> bool,
+    by_game: bool,
+    oldest: bool,
+    today: [i64; 3],
+) -> Vec<(String, Vec<usize>)> {
     let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
-    for (i, item) in items.iter().enumerate().filter(|(_, item)| filter.keeps(item)) {
+    for (i, item) in items.iter().enumerate().filter(|(_, item)| keep(item)) {
         let [year, month, day, ..] = item.date;
         let name = if by_game { item.game.clone() } else { period([year, month, day], today) };
         match groups.iter_mut().find(|(n, _)| same(n, &name)) {
@@ -129,7 +141,7 @@ pub fn when(taken: [i64; 6], today: [i64; 3]) -> String {
     format!("{date} {hour:02}:{minute:02}")
 }
 
-fn read(path: PathBuf, local: impl Fn(SystemTime) -> [i64; 6]) -> Option<Item> {
+fn read(path: PathBuf, inside: bool, local: impl Fn(SystemTime) -> [i64; 6]) -> Option<Item> {
     let about = path.metadata().ok()?;
     let mut head = Vec::new();
     std::fs::File::open(&path).ok()?.take(256).read_to_end(&mut head).ok()?;
@@ -138,14 +150,16 @@ fn read(path: PathBuf, local: impl Fn(SystemTime) -> [i64; 6]) -> Option<Item> {
     let taken = date_in(&name);
     let received = folder == crate::links::RECEIVED;
     let modified = about.modified().ok()?;
+    let (whole, _) = parts(&name);
+    let (first, title) = whole.split_once(TITLE).unwrap_or((&whole, ""));
+    // The clips of friends share one folder: the game is in their name.
+    let game = if inside && !received { folder } else { first.to_string() };
+    // Named by the user in the explorer.
+    let title = if taken.is_none() && title.is_empty() && game != first { first } else { title };
     Some(Item {
-        cut: name.contains(CUT),
-        // The clips of friends share one folder: the game is in their name.
-        game: match taken {
-            Some(_) if received => parts(&name).0,
-            Some(_) => folder,
-            None => name,
-        },
+        cut: uncut(name.strip_suffix(&date_of(&name)).unwrap_or(&name)).1,
+        title: title.to_string(),
+        game,
         received,
         date: taken.filter(|_| !received).unwrap_or_else(|| local(modified)),
         seconds: crate::mp4::duration_ms(&head).map(|ms| (ms as f64 / 1000.0).round() as u32),
@@ -155,12 +169,90 @@ fn read(path: PathBuf, local: impl Fn(SystemTime) -> [i64; 6]) -> Option<Item> {
     })
 }
 
+/// The date at the end of this name, as it is written, or nothing.
+fn date_of(name: &str) -> String {
+    if date_in(name).is_some() { name[name.len() - 19..].to_string() } else { String::new() }
+}
+
+/// Without the mark of a cut copy, and whether there was one.
+fn uncut(head: &str) -> (&str, bool) {
+    let head = head.trim();
+    match head.rsplit_once(CUT) {
+        Some((before, "")) => (before, true),
+        Some((before, number)) if number.trim_start().parse::<u32>().is_ok() => (before, true),
+        _ => (head, false),
+    }
+}
+
 /// "gmod coupé 2026-12-24 16-06-11" gives "gmod" and its date, as it is written.
 pub fn parts(name: &str) -> (String, String) {
-    let at = if date_in(name).is_some() { name.len() - 19 } else { name.len() };
-    let game = name[..at].split(CUT).next().unwrap_or_default().trim();
-    (game.to_string(), name[at..].to_string())
+    let date = date_of(name);
+    (uncut(&name[..name.len() - date.len()]).0.to_string(), date)
 }
+
+/// Where the clip goes with this title, which may be empty.
+pub fn titled(item: &Item, title: &str) -> PathBuf {
+    let name = item.path.file_stem().unwrap_or_default().to_string_lossy();
+    let date = date_of(&name);
+    let whole = name[..name.len() - date.len()].trim();
+    let (head, _) = uncut(whole);
+    let first = match head.split_once(TITLE) {
+        Some((first, _)) => first,
+        None if date.is_empty() => &item.game,
+        None => head,
+    };
+    // A title must not pass for a mark of Replik.
+    let title = crate::games::file_name(title).replace(TITLE, " - ").replace(CUT, "\u{a0}coupé");
+    let title: String = title.chars().take(LONGEST_TITLE).collect();
+    let title = title.trim();
+    let title = if title.is_empty() { String::new() } else { format!("{TITLE}{title}") };
+    let mark = &whole[head.len()..];
+    item.path.with_file_name(format!("{first}{title}{mark} {date}").trim().to_string() + ".mp4")
+}
+
+/// The clips that the user wants to find again, listed next to them: the list
+/// follows the folder wherever it goes.
+#[derive(Default)]
+pub struct Favorites {
+    folder: PathBuf,
+    clips: std::collections::HashSet<PathBuf>,
+}
+
+impl Favorites {
+    pub fn load(folder: &Path) -> Self {
+        let text = std::fs::read_to_string(folder.join(FAVORITES)).unwrap_or_default();
+        let clips = text.lines().filter(|l| !l.is_empty()).map(|l| folder.join(l)).collect();
+        Self { folder: folder.into(), clips }
+    }
+
+    pub fn has(&self, clip: &Path) -> bool {
+        self.clips.contains(clip)
+    }
+
+    pub fn set(&mut self, clip: &Path, on: bool) -> std::io::Result<()> {
+        let changed = if on { self.clips.insert(clip.into()) } else { self.clips.remove(clip) };
+        if changed { self.save() } else { Ok(()) }
+    }
+
+    pub fn renamed(&mut self, from: &Path, to: &Path) -> std::io::Result<()> {
+        if !self.clips.remove(from) {
+            return Ok(());
+        }
+        self.clips.insert(to.into());
+        self.save()
+    }
+
+    fn save(&self) -> std::io::Result<()> {
+        let inside = self.clips.iter().filter_map(|c| c.strip_prefix(&self.folder).ok());
+        let mut lines: Vec<_> = inside.map(|c| format!("{}\n", c.display())).collect();
+        lines.sort();
+        let partial = self.folder.join(FAVORITES).with_extension("part");
+        std::fs::write(&partial, lines.concat())?;
+        std::fs::rename(partial, self.folder.join(FAVORITES))
+    }
+}
+
+const FAVORITES: &str = "favoris.txt";
 
 /// This path, or one next to it if it is taken.
 pub fn free_name(path: &Path) -> PathBuf {
@@ -188,11 +280,15 @@ pub fn scan(folder: &Path, known: &[Item], local: impl Fn(SystemTime) -> [i64; 6
     let inside = |f: &Path| std::fs::read_dir(f).into_iter().flatten().flatten().collect::<Vec<_>>();
     let mut files = Vec::new();
     for file in inside(folder) {
-        if file.path().is_dir() { files.extend(inside(&file.path())) } else { files.push(file) }
+        if file.path().is_dir() {
+            files.extend(inside(&file.path()).into_iter().map(|f| (f, true)));
+        } else {
+            files.push((file, false));
+        }
     }
     let known: std::collections::HashMap<&Path, &Item> = known.iter().map(|i| (i.path.as_path(), i)).collect();
     let mut items = Vec::new();
-    for file in files {
+    for (file, inside) in files {
         let path = file.path();
         if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("mp4")) {
             continue;
@@ -201,7 +297,7 @@ pub fn scan(folder: &Path, known: &[Item], local: impl Fn(SystemTime) -> [i64; 6
         let about = file.metadata().ok().and_then(|m| Some((m.len(), m.modified().ok()?)));
         match known.get(path.as_path()).filter(|k| about == Some((k.bytes, k.modified))) {
             Some(item) => items.push((*item).clone()),
-            None => items.extend(read(path, &local)),
+            None => items.extend(read(path, inside, &local)),
         }
     }
     items.sort_by(|a, b| (b.date, b.modified).cmp(&(a.date, a.modified)));
@@ -271,6 +367,7 @@ mod tests {
         let item = |game: &str, date: [i64; 3], received| Item {
             path: game.into(),
             game: game.into(),
+            title: String::new(),
             date: [date[0], date[1], date[2], 12, 0, 0],
             seconds: None,
             bytes: 0,
@@ -287,7 +384,7 @@ mod tests {
         ];
         let today = [2027, 1, 2];
         let show = |filter: &Filter, by_game, oldest| {
-            let groups = arrange(&clips, filter, by_game, oldest, today);
+            let groups = arrange(&clips, |c| filter.keeps(c), by_game, oldest, today);
             groups.iter().map(|(n, c)| format!("{n} {c:?}")).collect::<Vec<_>>().join(", ")
         };
         assert_eq!(
@@ -299,5 +396,59 @@ mod tests {
         assert_eq!(show(&Filter::Game("lol".into()), false, true), "Décembre 2025 [4], Décembre 2026 [3], Hier [1]");
         assert_eq!(show(&Filter::Received, false, false), "Ces 7 derniers jours [2]");
         assert_eq!(games(&clips), [("LoL".to_string(), 3), ("Rust".to_string(), 2)]);
+    }
+
+    #[test]
+    fn a_title_lives_in_the_name_of_the_file() {
+        let root = std::env::temp_dir().join(format!("replik-titles-{}", std::process::id()));
+        let folder = root.join("LoL");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::create_dir_all(root.join("Reçus")).unwrap();
+        // Written, renamed and read again.
+        let check = |name: &str, title: &str, expected: &str| {
+            let path = root.join(name);
+            std::fs::write(&path, b"x").unwrap();
+            let find = |p: &Path| scan(&root, &[], |_| [0; 6]).into_iter().find(|i| i.path == p).unwrap();
+            let before = find(&path);
+            let to = titled(&before, title);
+            assert_eq!(to.file_name().unwrap().to_str().unwrap(), expected);
+            std::fs::rename(&path, &to).unwrap();
+            let after = find(&to);
+            assert_eq!((&after.game, after.cut), (&before.game, before.cut), "{expected}");
+            assert_eq!(titled(&after, &after.title), to);
+            std::fs::remove_file(&to).unwrap();
+            after.title
+        };
+        let title = check("LoL/LoL 2026-12-24 16-06-11.mp4", " Quadra : \"facile\" ", "LoL – Quadra facile 2026-12-24 16-06-11.mp4");
+        assert_eq!(title, "Quadra facile");
+        check("LoL/LoL – Quadra 2026-12-24 16-06-11.mp4", "Penta", "LoL – Penta 2026-12-24 16-06-11.mp4");
+        assert_eq!(check("LoL/LoL – Quadra 2026-12-24 16-06-11.mp4", " ", "LoL 2026-12-24 16-06-11.mp4"), "");
+        check("LoL/LoL coupé 2 2026-12-24 16-06-11.mp4", "Penta", "LoL – Penta coupé 2 2026-12-24 16-06-11.mp4");
+        check("Reçus/Rust 2026-12-24 16-06-11.mp4", "Raid", "Rust – Raid 2026-12-24 16-06-11.mp4");
+        assert_eq!(check("LoL/fou rire.mp4", "Fou rire 2", "LoL – Fou rire 2.mp4"), "Fou rire 2");
+        assert_eq!(check("LoL/LoL 2026-12-24 16-06-11.mp4", "Il a coupé", "LoL – Il a\u{a0}coupé 2026-12-24 16-06-11.mp4"), "Il a\u{a0}coupé");
+        assert_eq!(check("LoL/LoL 2026-12-24 16-06-11.mp4", "a – b", "LoL – a - b 2026-12-24 16-06-11.mp4"), "a - b");
+        assert_eq!(check("LoL/LoL 2026-12-24 16-06-11.mp4", &"é".repeat(90), &format!("LoL – {} 2026-12-24 16-06-11.mp4", "é".repeat(40))), "é".repeat(40));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn favorites_are_kept_with_the_clips() {
+        let root = std::env::temp_dir().join(format!("replik-favorites-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let (a, b, c) = (root.join("LoL/été.mp4"), root.join("b.mp4"), root.join("LoL/c.mp4"));
+        let mut list = Favorites::load(&root);
+        list.set(&a, true).unwrap();
+        list.set(&b, true).unwrap();
+        list.set(&b, false).unwrap();
+        list.renamed(&a, &c).unwrap();
+        list.renamed(&b, &a).unwrap();
+        let again = Favorites::load(&root);
+        assert_eq!([&a, &b, &c].map(|p| again.has(p)), [false, false, true]);
+        // The folder was moved.
+        let moved = root.with_extension("ailleurs");
+        std::fs::rename(&root, &moved).unwrap();
+        assert!(Favorites::load(&moved).has(&moved.join("LoL/c.mp4")));
+        std::fs::remove_dir_all(&moved).unwrap();
     }
 }

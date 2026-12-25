@@ -6,7 +6,6 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Result, w};
 
 pub const MESSAGE: u32 = WM_APP + 1;
-const SIZE: usize = 32;
 
 pub enum Choice {
     Open,
@@ -19,10 +18,12 @@ pub struct Tray {
 }
 
 fn icon(active: bool) -> Result<HICON> {
-    let mut pixels = crate::logo::draw(SIZE, active);
+    // Drawn at its real size, which depends on the screen.
+    let size = unsafe { GetSystemMetrics(SM_CXSMICON) }.clamp(16, 64) as usize;
+    let mut pixels = crate::logo::draw(size, active, true);
     pixels.chunks_exact_mut(4).for_each(|p| p.swap(0, 2));
-    let mask = [0u8; SIZE * SIZE / 8];
-    unsafe { CreateIcon(None, SIZE as i32, SIZE as i32, 1, 32, mask.as_ptr(), pixels.as_ptr()) }
+    let mask = vec![0u8; size.div_ceil(16) * 2 * size];
+    unsafe { CreateIcon(None, size as i32, size as i32, 1, 32, mask.as_ptr(), pixels.as_ptr()) }
 }
 
 impl Tray {

@@ -174,6 +174,15 @@ fn send_pieces(
     answer["expire"].as_u64().ok_or_else(strange)
 }
 
+/// The clip has a new name on the disk: its link stays with it.
+pub fn renamed(from: &Path, to: &Path) -> io::Result<()> {
+    let _lists = LISTS.lock().unwrap();
+    let mut all = links();
+    let Some(link) = all.iter_mut().find(|l| l.clip == from) else { return Ok(()) };
+    link.clip = to.into();
+    keep_links(&all)
+}
+
 /// Writes down that a clip must go offline. The order survives a cut in the
 /// connection, or the end of Replik.
 pub fn plan_withdrawal(link: &Link) -> io::Result<()> {

@@ -19,7 +19,7 @@ fn resource(out: &mut Vec<u8>, kind: u16, name: u16, data: &[u8]) {
 
 /// An icon image is a bitmap, bottom line first, followed by an unused mask.
 fn bitmap(size: usize) -> Vec<u8> {
-    let pixels = logo::draw(size, true);
+    let pixels = logo::draw(size, true, true);
     let mut out = Vec::new();
     for v in [40, size as u32, size as u32 * 2, 1 | 32 << 16, 0, 0, 0, 0, 0, 0] {
         out.extend(v.to_le_bytes());

@@ -195,7 +195,8 @@ impl Editor {
                 outcome = Some(Outcome::Back);
             }
             ui.add_space(6.0);
-            ui.label(RichText::new(&self.clip.game).font(semibold(16.0)));
+            let name = if self.clip.title.is_empty() { &self.clip.game } else { &self.clip.title };
+            ui.label(RichText::new(name).font(semibold(16.0)));
             ui.label(RichText::new(library::when(self.clip.date, crate::system::today())).color(WEAK));
         });
 

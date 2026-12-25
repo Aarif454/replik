@@ -291,6 +291,25 @@ pub fn pick_folder(current: &Path) -> Option<PathBuf> {
     }
 }
 
+/// Asks for a sound. Blocks: not for the thread that draws.
+pub fn pick_sound() -> Option<PathBuf> {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL).ok()?;
+        dialog.SetOptions(dialog.GetOptions().ok()? | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST).ok()?;
+        let kinds = [Common::COMDLG_FILTERSPEC {
+            pszName: w!("Sons"),
+            pszSpec: w!("*.wav;*.mp3;*.m4a;*.aac;*.wma;*.flac;*.mp4"),
+        }];
+        dialog.SetFileTypes(&kinds).ok()?;
+        dialog.Show(None).ok()?;
+        let name = dialog.GetResult().ok()?.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let path = name.to_string().ok();
+        CoTaskMemFree(Some(name.0 as _));
+        path.map(Into::into)
+    }
+}
+
 /// Width, height and RGBA pixels of the picture the explorer shows for a video.
 pub fn thumbnail(path: &Path, width: i32, height: i32) -> Result<(usize, usize, Vec<u8>)> {
     unsafe {

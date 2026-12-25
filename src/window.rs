@@ -16,11 +16,10 @@ use windows::Win32::UI::WindowsAndMessaging::{SW_RESTORE, SetForegroundWindow, S
 use crate::cloud::{self, Account, Friend};
 use crate::cut::Progress;
 use crate::editor::{Editor, Outcome};
-use crate::library::{self, Filter, Item};
+use crate::library::{self, Favorites, Filter, Item};
 use crate::links::{self, Link, Order};
 use crate::settings::{self, App, DISCORD_SIZES, GameChoice, QUALITIES, Settings};
-use crate::{recode, share};
-use crate::system;
+use crate::{chime, recode, share, system};
 
 const BACK: Color32 = Color32::from_rgb(0x13, 0x14, 0x16);
 pub const CARD: Color32 = Color32::from_rgb(0x1C, 0x1E, 0x21);
@@ -39,6 +38,9 @@ const SHARE: &str = "\u{E72D}";
 const FOLDER: &str = "\u{E838}";
 const TRASH: &str = "\u{E74D}";
 const DOWN: &str = "\u{E70D}";
+const PENCIL: &str = "\u{E70F}";
+const STAR: &str = "\u{E734}";
+const STAR_FULL: &str = "\u{E735}";
 
 /// Clips shown at first, and added by each click on the button below them.
 const PAGE: usize = 60;
@@ -72,7 +74,7 @@ pub fn run() {
         Some(vec2(w.parse().ok()?, h.parse().ok()?))
     });
     let size = size.unwrap_or(vec2(980.0, 680.0));
-    let icon = IconData { rgba: crate::logo::draw(64, true), width: 64, height: 64 };
+    let icon = IconData { rgba: crate::logo::draw(64, true, true), width: 64, height: 64 };
     let mut viewport = ViewportBuilder::default()
         .with_title("Replik")
         .with_inner_size(size)
@@ -223,6 +225,8 @@ enum News {
     Clips(Vec<Item>),
     Picture(PathBuf, Option<ColorImage>),
     Folder(PathBuf),
+    /// The user chose another sound: its name, or what went wrong.
+    Chime(Result<String, String>),
     /// Whether the code was just given, and what the service says about it.
     Account(bool, Status),
     /// What became of the clips to take offline, and what to say if all went well.
@@ -242,6 +246,11 @@ struct Window {
     limit: usize,
     filter: Filter,
     oldest: bool,
+    favorites: Favorites,
+    /// Shows nothing else than them.
+    only_favorites: bool,
+    /// The clip being given a title, and what is typed.
+    naming: Option<(PathBuf, String)>,
     news: Receiver<News>,
     tell: Sender<News>,
     look: Sender<Look>,
@@ -366,12 +375,11 @@ impl Window {
         let (look, folders) = channel();
         let (context, sender, folder) = (ctx.clone(), tell.clone(), settings.folder.clone());
         std::thread::spawn(move || librarian(context, sender, folders, folder));
-        let logo = ColorImage::from_rgba_unmultiplied([64, 64], &crate::logo::draw(64, true));
+        let logo = ColorImage::from_rgba_unmultiplied([64, 64], &crate::logo::draw(64, true, false));
         let tab = if picture.as_ref().is_some_and(|p| p.contains("reglages")) { Tab::Settings } else { Tab::Clips };
         Self {
             tab,
             saved: settings.clone(),
-            settings,
             autostart: system::starts_with_windows(),
             logo: ctx.load_texture("logo", logo, TextureOptions::LINEAR),
             clips: None,
@@ -379,6 +387,9 @@ impl Window {
             limit: PAGE,
             filter: Filter::All,
             oldest: false,
+            favorites: Favorites::load(&settings.folder),
+            only_favorites: false,
+            naming: None,
             news,
             tell,
             look,
@@ -397,6 +408,7 @@ impl Window {
             asked: false,
             typed_code: String::new(),
             typed_name: String::new(),
+            settings,
             doomed: None,
             notice: None,
             picture,
@@ -430,6 +442,11 @@ impl Window {
                     }
                 }
                 News::Folder(folder) => self.settings.folder = folder,
+                News::Chime(Ok(name)) => {
+                    self.settings.chime_name = name;
+                    chime::play(true, self.settings.chime_volume);
+                }
+                News::Chime(Err(e)) => self.notice = Some((format!("Son non changé : {e}"), Instant::now())),
                 News::Words(words) => self.notice = Some((words, Instant::now())),
                 News::Withdrawn(words, result) => {
                     let text = match (words, result) {
@@ -623,13 +640,48 @@ impl Window {
         }
         if self.settings.folder != self.saved.folder {
             self.clips = None;
+            self.naming = None;
+            self.favorites = Favorites::load(&self.settings.folder);
             self.filter = Filter::All;
             let _ = self.look.send(Look::Folder(self.settings.folder.clone()));
         }
         if let Err(e) = self.settings.save(&system::settings_path()) {
             self.notice = Some((format!("Réglages non enregistrés : {e}"), Instant::now()));
         }
+        // The slider has just been released: lets the user hear the result.
+        if self.settings.chime_volume != self.saved.chime_volume && self.picture.is_none() {
+            chime::play(!self.settings.chime_name.is_empty(), self.settings.chime_volume);
+        }
         self.saved = self.settings.clone();
+    }
+
+    /// Gives a title to a clip, or takes it back when it is empty.
+    fn rename(&mut self, clip: &Path, title: &str) {
+        let Some(item) = self.clips.iter_mut().flatten().find(|c| c.path == clip) else { return };
+        let to = library::titled(item, title);
+        if to == clip {
+            return;
+        }
+        if self.sharing.as_ref().is_some_and(|s| s.clip == clip) {
+            self.notice = Some(("Attends la fin du partage pour renommer ce clip".into(), Instant::now()));
+            return;
+        }
+        // The same name in other letters is the same file for Windows.
+        let same = to.to_string_lossy().to_lowercase() == clip.to_string_lossy().to_lowercase();
+        let to = if same { to } else { library::free_name(&to) };
+        if std::fs::rename(clip, &to).is_err() {
+            self.notice = Some(("Ce clip n'a pas pu être renommé. Il est peut-être ouvert ailleurs.".into(), Instant::now()));
+            return;
+        }
+        item.path = to.clone();
+        item.title = title.trim().to_string();
+        self.links.iter_mut().filter(|l| l.clip == clip).for_each(|l| l.clip = to.clone());
+        if let Some(picture) = self.pictures.known.remove(clip) {
+            self.pictures.known.insert(to.clone(), picture);
+        }
+        if let Err(e) = self.favorites.renamed(clip, &to).and(cloud::renamed(clip, &to)) {
+            self.notice = Some((format!("Clip renommé, mais pas partout : {e}"), Instant::now()));
+        }
     }
 
     fn listen_for_key(&mut self, ctx: &Context) {
@@ -727,8 +779,16 @@ impl Window {
             let card = ((width + GAP) / columns - GAP).floor();
             ui.spacing_mut().item_spacing = vec2(GAP, GAP);
             let frame = ui.ctx().cumulative_frame_nr();
-            filters(ui, clips, &mut self.settings.by_game, &mut self.filter, &mut self.oldest);
-            let groups = library::arrange(clips, &self.filter, self.settings.by_game, self.oldest, today);
+            filters(ui, clips, &mut self.settings.by_game, &mut self.filter, &mut self.only_favorites, &mut self.oldest);
+            let keep = |c: &Item| self.filter.keeps(c) && (!self.only_favorites || self.favorites.has(&c.path));
+            let groups = library::arrange(clips, keep, self.settings.by_game, self.oldest, today);
+            if groups.is_empty() {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(120.0);
+                    ui.label(RichText::new("Aucun favori ici").font(semibold(20.0)));
+                    ui.label(RichText::new("Clique sur l'étoile d'un clip pour le retrouver ici.").color(WEAK));
+                });
+            }
             let total: usize = groups.iter().map(|(_, g)| g.len()).sum();
             let mut left = self.limit;
             for (name, group) in &groups {
@@ -747,11 +807,13 @@ impl Window {
                                 sharing: sharing.map(|s| (s.way, s.progress.done.load(Relaxed))),
                                 link: self.links.iter().find(|l| l.clip == clip.path),
                                 discord: self.settings.discord,
+                                favorite: self.favorites.has(&clip.path),
                             };
+                            let naming = self.naming.as_mut().filter(|(path, _)| *path == clip.path).map(|(_, text)| text);
                             let place = Rect::from_min_size(ui.cursor().min, vec2(card, card));
                             let near = ui.is_rect_visible(place.expand(120.0));
                             let picture = if near { self.pictures.show(&clip.path, frame, &self.look) } else { None };
-                            let asked = show_clip(ui, clip, picture, card, today, &state);
+                            let asked = show_clip(ui, clip, picture, card, today, &state, naming);
                             if let Some(asked) = asked {
                                 answer = Some((asked, clip.path.clone()));
                             }
@@ -796,6 +858,21 @@ impl Window {
             Some((Answer::StopSharing, _)) => {
                 self.sharing.iter().for_each(|s| s.progress.stop.store(true, Relaxed));
             }
+            Some((Answer::Star, path)) => {
+                let on = !self.favorites.has(&path);
+                if let Err(e) = self.favorites.set(&path, on) {
+                    self.notice = Some((format!("Favori non enregistré : {e}"), Instant::now()));
+                }
+            }
+            Some((Answer::Name, path)) => {
+                let title = self.clips.iter().flatten().find(|c| c.path == path).map(|c| c.title.clone());
+                self.naming = Some((path, title.unwrap_or_default()));
+            }
+            Some((Answer::Named(keep), path)) => {
+                if let Some((_, title)) = self.naming.take().filter(|_| keep) {
+                    self.rename(&path, &title);
+                }
+            }
             Some((Answer::Ask, path)) => self.doomed = Some(path),
             Some((Answer::Keep, _)) => self.doomed = None,
             Some((Answer::Delete, path)) => {
@@ -804,6 +881,7 @@ impl Window {
                     Ok(()) => {
                         self.clips.as_mut().unwrap().retain(|c| c.path != path);
                         self.stop_sharing(&path);
+                        let _ = self.favorites.set(&path, false);
                         self.withdraw(ui.ctx(), &path, "Clip supprimé, et son lien retiré");
                         "Clip supprimé"
                     }
@@ -943,6 +1021,36 @@ impl Window {
                         });
                     });
                 });
+                section(ui, "Son de confirmation", |ui| {
+                    row(ui, "Quand le clip est prêt", "Il n'est pas ajouté à tes clips", |ui| {
+                        toggle(ui, &mut s.chime, "Son de confirmation");
+                        if s.chime {
+                            slider(ui, &mut s.chime_volume, 0..=100, "Volume du son de confirmation", |n| format!("{n} %"));
+                        }
+                    });
+                    if s.chime {
+                        let ours = s.chime_name.is_empty();
+                        let name = if ours { "Celui de Replik" } else { &s.chime_name }.to_string();
+                        row(ui, "Son", &name, |ui| {
+                            if ui.button("Changer").on_hover_text("Un fichier à toi : mp3, wav… 5 secondes au plus").clicked() {
+                                let (tell, ctx) = (self.tell.clone(), ui.ctx().clone());
+                                std::thread::spawn(move || {
+                                    let Some(file) = system::pick_sound() else { return };
+                                    let name = file.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                                    let _ = tell.send(News::Chime(chime::choose(&file).map(|_| name)));
+                                    ctx.request_repaint();
+                                });
+                            }
+                            if ui.button("Écouter").clicked() {
+                                chime::play(!ours, s.chime_volume);
+                            }
+                            if !ours && ui.button("Par défaut").clicked() {
+                                s.chime_name.clear();
+                                chime::play(false, s.chime_volume);
+                            }
+                        });
+                    }
+                });
                 section(ui, "Image", |ui| {
                     let now = QUALITIES.iter().position(|q| (q.1, q.2) == (s.height, s.megabits));
                     let help = format!("{}p, {} Mb/s", s.height, s.megabits);
@@ -974,9 +1082,6 @@ impl Window {
                     wish = sharing_rows(ui, s, &self.account, &mut self.typed_code, &mut self.typed_name);
                 });
                 section(ui, "Replik", |ui| {
-                    row(ui, "Son de confirmation", "Quand le clip est prêt", |ui| {
-                        toggle(ui, &mut s.chime, "Son de confirmation");
-                    });
                     row(ui, "Démarrer avec Windows", "Sans ouvrir cette fenêtre", |ui| {
                         if toggle(ui, &mut self.autostart, "Démarrer avec Windows") {
                             system::start_with_windows(std::env::current_exe().ok().filter(|_| self.autostart));
@@ -1110,6 +1215,10 @@ enum Answer {
     CopyLink,
     Withdraw,
     StopSharing,
+    Star,
+    /// Starts to type a title, then keeps it or not.
+    Name,
+    Named(bool),
     Ask,
     Keep,
     Delete,
@@ -1121,6 +1230,7 @@ struct State<'a> {
     sharing: Option<(Way, u32)>,
     link: Option<&'a Link>,
     discord: u32,
+    favorite: bool,
 }
 
 /// One clip, and what the user wants to do about deleting it.
@@ -1131,10 +1241,12 @@ fn show_clip(
     width: f32,
     today: [i64; 3],
     state: &State,
+    naming: Option<&mut String>,
 ) -> Option<Answer> {
     let height = (width * 9.0 / 16.0).round();
     let (area, _) = ui.allocate_exact_size(vec2(width, height + 54.0), Sense::hover());
     let image = Rect::from_min_size(area.min, vec2(width, height));
+    let over = ui.rect_contains_pointer(area);
     let answer = ui.interact(image, ui.scope_id().with(&clip.path), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
     answer.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("Lire le clip de {}", clip.game)));
     let painter = ui.painter();
@@ -1157,6 +1269,9 @@ fn show_clip(
         painter.rect_filled(place, 5.0, Color32::from_black_alpha(190));
         painter.galley(place.center() - galley.size() / 2.0, galley, TEXT);
     };
+    if !clip.title.is_empty() {
+        badge(clip.game.clone(), Align2::LEFT_TOP);
+    }
     if let Some(seconds) = clip.seconds {
         badge(format!("{}:{:02}", seconds / 60, seconds % 60), Align2::RIGHT_BOTTOM);
     }
@@ -1169,7 +1284,7 @@ fn show_clip(
     if state.doomed {
         painter.rect_filled(image, 9.0, Color32::from_black_alpha(215));
         let question = image.center() - vec2(0.0, 24.0);
-        painter.text(question, Align2::CENTER_CENTER, "Supprimer définitivement ?", semibold(14.5), TEXT);
+        painter.text(question, Align2::CENTER_CENTER, if state.favorite { "Supprimer ce favori définitivement ?" } else { "Supprimer définitivement ?" }, semibold(14.5), TEXT);
         let place = |x: f32| Rect::from_center_size(image.center() + vec2(x, 20.0), vec2(100.0, 34.0));
         if ui.place(place(-55.0), Button::new("Annuler")).clicked() {
             wanted = Some(Answer::Keep);
@@ -1190,17 +1305,59 @@ fn show_clip(
         if ui.place(place, Button::new("Annuler")).clicked() {
             wanted = Some(Answer::StopSharing);
         }
-    } else if answer.clicked() {
-        system::open(&clip.path);
+    } else {
+        if answer.clicked() {
+            system::open(&clip.path);
+        }
+        let place = Rect::from_center_size(image.right_top() + vec2(-23.0, 23.0), Vec2::splat(30.0));
+        let name = if state.favorite { "Retirer des favoris" } else { "Ajouter aux favoris" };
+        let star = ui.interact(place, ui.scope_id().with((&clip.path, "favori")), Sense::click());
+        star.widget_info(|| WidgetInfo::selected(Role::CheckBox, true, state.favorite, name));
+        if state.favorite || over || star.has_focus() {
+            let bright = state.favorite || star.hovered() || star.has_focus();
+            ui.painter().circle_filled(place.center(), 15.0, Color32::from_black_alpha(190));
+            let (sign, color) = (if state.favorite { STAR_FULL } else { STAR }, if bright { ACCENT } else { TEXT });
+            ui.painter().text(place.center(), Align2::CENTER_CENTER, sign, icons(15.0), color);
+        }
+        if star.on_hover_text(name).on_hover_cursor(CursorIcon::PointingHand).clicked() {
+            wanted = Some(Answer::Star);
+        }
     }
 
+    if let Some(text) = naming {
+        let place = Rect::from_min_size(pos2(area.left(), image.bottom() + 9.0), vec2(width, 36.0));
+        let hint = RichText::new("Titre du clip, puis Entrée").color(WEAK);
+        let edit = TextEdit::singleline(text).hint_text(hint).char_limit(library::LONGEST_TITLE).margin(Margin::symmetric(10, 8));
+        let edit = ui.place(place, edit);
+        if edit.lost_focus() {
+            return Some(Answer::Named(!ui.input(|i| i.key_pressed(Key::Escape))));
+        }
+        if !edit.has_focus() {
+            edit.request_focus();
+        }
+        return wanted;
+    }
     let buttons = 128.0;
     let line = |y: f32| Rect::from_min_size(pos2(area.left() + 2.0, image.bottom() + y), vec2(width - buttons, 20.0));
     let put = |ui: &mut Ui, area: Rect, text: RichText| {
         let mut place = ui.new_child(UiBuilder::new().max_rect(area).layout(Layout::left_to_right(Align::Center)));
         place.add(Label::new(text).truncate());
     };
-    put(ui, line(8.0), RichText::new(&clip.game).font(semibold(14.5)));
+    let title = if clip.title.is_empty() { &clip.game } else { &clip.title };
+    let name = ui.interact(line(8.0), ui.scope_id().with((&clip.path, "nom")), Sense::click());
+    name.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("Renommer {title}")));
+    let mut text = epaint::text::LayoutJob::default();
+    text.append(title, 0.0, TextFormat { font_id: semibold(14.5), color: TEXT, ..Default::default() });
+    if over || name.has_focus() {
+        let color = if name.hovered() || name.has_focus() { ACCENT } else { WEAK };
+        text.append(PENCIL, 8.0, TextFormat { font_id: icons(12.0), color, valign: Align::Center, ..Default::default() });
+    }
+    text.wrap = epaint::text::TextWrapping::truncate_at_width(line(8.0).width());
+    let galley = ui.painter().layout_job(text);
+    ui.painter().galley(line(8.0).min, galley, TEXT);
+    if name.on_hover_text("Renommer").on_hover_cursor(CursorIcon::PointingHand).clicked() {
+        wanted = Some(Answer::Name);
+    }
     let size = format!("{} Mo", (clip.bytes as f64 / 1e6).ceil());
     let about = format!("{} · {size}", library::when(clip.date, today));
     put(ui, line(28.0), RichText::new(about).size(12.5).color(WEAK));
@@ -1251,9 +1408,9 @@ fn show_clip(
 }
 
 /// How the clips are arranged, and which ones are shown.
-fn filters(ui: &mut Ui, clips: &[Item], by_game: &mut bool, filter: &mut Filter, oldest: &mut bool) {
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
+fn filters(ui: &mut Ui, clips: &[Item], by_game: &mut bool, filter: &mut Filter, favorites: &mut bool, oldest: &mut bool) {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
         for (name, way) in [("Par date", false), ("Par jeu", true)] {
             let on = *by_game == way;
             let text = RichText::new(name).color(if on { ON_ACCENT } else { TEXT });
@@ -1298,6 +1455,14 @@ fn filters(ui: &mut Ui, clips: &[Item], by_game: &mut bool, filter: &mut Filter,
         });
         if let Some(chosen) = chosen {
             *filter = chosen;
+        }
+        let mut text = epaint::text::LayoutJob::default();
+        let color = if *favorites { ON_ACCENT } else { TEXT };
+        let format = |font| TextFormat { font_id: font, color, valign: Align::Center, ..Default::default() };
+        text.append(if *favorites { STAR_FULL } else { STAR }, 0.0, format(icons(12.0)));
+        text.append("Favoris", 7.0, format(FontId::proportional(14.5)));
+        if ui.add(Button::new(text).fill(if *favorites { ACCENT } else { RAISED })).clicked() {
+            *favorites = !*favorites;
         }
         if ui.button(if *oldest { "Plus anciens d'abord" } else { "Plus récents d'abord" }).on_hover_text("Inverser l'ordre").clicked() {
             *oldest = !*oldest;

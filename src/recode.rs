@@ -158,6 +158,64 @@ unsafe fn run(path: &Path, piece: &Piece) -> Result<Redone> {
     }
 }
 
+/// The start of the sound of any file that Windows can read.
+pub fn sound(path: &Path, seconds: f64) -> Result<crate::chime::Sound> {
+    const SOUND: u32 = MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32;
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        MFStartup(MF_VERSION, MFSTARTUP_FULL)?;
+        let reader = MFCreateSourceReaderFromURL(&HSTRING::from(path), None)?;
+        let ask = |kind: &GUID, bits: u32| {
+            let format = MFCreateMediaType()?;
+            format.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
+            format.SetGUID(&MF_MT_SUBTYPE, kind)?;
+            format.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, bits)?;
+            reader.SetCurrentMediaType(SOUND, None, &format)
+        };
+        // Files of sound editors often have more than 16 bits, and stay as they are.
+        let formats = [(&MFAudioFormat_PCM, 16), (&MFAudioFormat_Float, 32), (&MFAudioFormat_PCM, 24), (&MFAudioFormat_PCM, 32)];
+        let refused = || Error::from(MF_E_INVALIDMEDIATYPE);
+        let (kind, bits) = formats.into_iter().find(|(kind, bits)| ask(kind, *bits).is_ok()).ok_or_else(refused)?;
+        let format = reader.GetCurrentMediaType(SOUND)?;
+        let rate = format.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND)?;
+        let channels = format.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS)? as usize;
+        if rate == 0 || channels == 0 {
+            return Err(refused());
+        }
+        let width = bits as usize / 8;
+        let most = (rate as f64 * seconds) as usize * channels * width;
+        let mut data = Vec::new();
+        while data.len() < most {
+            let (mut flags, mut sample) = (0, None);
+            reader.ReadSample(SOUND, 0, None, Some(&mut flags), None, Some(&mut sample))?;
+            if let Some(sample) = sample {
+                let buffer = sample.ConvertToContiguousBuffer()?;
+                let (mut start, mut length) = (std::ptr::null_mut(), 0);
+                buffer.Lock(&mut start, None, Some(&mut length))?;
+                data.extend_from_slice(std::slice::from_raw_parts(start, length as usize));
+                buffer.Unlock()?;
+            }
+            if flags & (MF_SOURCE_READERF_ENDOFSTREAM.0 | MF_SOURCE_READERF_ERROR.0) as u32 != 0 {
+                break;
+            }
+        }
+        let float = *kind == MFAudioFormat_Float;
+        let read = |s: &[u8]| match float {
+            true => (f32::from_le_bytes([s[0], s[1], s[2], s[3]]).clamp(-1.0, 1.0) * i16::MAX as f32) as i16,
+            // The two strongest bytes come last.
+            false => i16::from_le_bytes([s[width - 2], s[width - 1]]),
+        };
+        let mut samples: Vec<i16> = data.chunks_exact(width).map(read).collect();
+        if channels <= 2 {
+            return Ok(crate::chime::Sound { rate, channels: channels as u16, samples });
+        }
+        // The sound of a film: everything goes into one channel.
+        let mix = |f: &[i16]| (f.iter().map(|s| *s as i32).sum::<i32>() / channels as i32) as i16;
+        samples = samples.chunks_exact(channels).map(mix).collect();
+        Ok(crate::chime::Sound { rate, channels: 1, samples })
+    }
+}
+
 /// Compresses the sound that players hear by default. See `share::Resound`.
 pub fn resound(path: &Path, bitrate: u32) -> std::io::Result<Vec<Vec<u8>>> {
     const SOUND: u32 = MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32;

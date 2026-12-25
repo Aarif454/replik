@@ -9,7 +9,6 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
 use windows::Win32::Foundation::*;
-use windows::Win32::Media::Audio::{PlaySoundW, SND_ALIAS, SND_ASYNC, SND_NODEFAULT};
 use windows::Win32::Media::MediaFoundation::{MF_VERSION, MFSTARTUP_LITE, MFStartup};
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -28,7 +27,7 @@ use crate::video::{self, Stats};
 use crate::settings::{self, App, Settings};
 use crate::system::data_folder;
 use crate::tray::{self, Tray};
-use crate::{audio, game, install, log, system};
+use crate::{audio, chime, game, install, log, system};
 
 struct Options {
     settings: Settings,
@@ -209,17 +208,16 @@ impl Recording {
         let asked = Instant::now();
         let path = clip_path(&s.folder, &self.game.title);
         let shown = path.display().to_string();
-        let (chime, writing) = (s.chime, self.busy.clone());
+        let sound = s.chime.then(|| (!s.chime_name.is_empty(), s.chime_volume));
+        let writing = self.busy.clone();
         let done = move |result: std::io::Result<clip::Saved>| {
             let _writing = writing;
             match result {
                 Ok(s) => {
                     let took = asked.elapsed().as_millis();
                     log!("clip : {shown} | {:.1} s | {:.1} Mo | pret en {took} ms", s.seconds, s.bytes as f64 / 1e6);
-                    if chime {
-                        unsafe {
-                            let _ = PlaySoundW(w!("SystemAsterisk"), None, SND_ALIAS | SND_ASYNC | SND_NODEFAULT);
-                        }
+                    if let Some((chosen, volume)) = sound {
+                        chime::play(chosen, volume);
                     }
                 }
                 Err(e) => log!("clip impossible : {e}"),

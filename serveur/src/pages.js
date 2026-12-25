@@ -3,9 +3,14 @@
 const html = (texte) =>
   String(texte).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 
-const LOGO = `<svg viewBox="0 0 100 100" width="28" height="28" aria-hidden="true"><path d="M24 4h52a20 20 0 0 1 20 20v38a20 20 0 0 1-20 20H45L20 98V81.6A20 20 0 0 1 4 62V24A20 20 0 0 1 24 4z" fill="#ff6b4a"/><path d="M38.5 25v36L68 43z" fill="#fff"/></svg>`;
+const DESSIN = `<path d="M4.75 33V17A12.25 12.25 0 0 1 17 4.75h16M67 4.75h16A12.25 12.25 0 0 1 95.25 17v16M95.25 67v16A12.25 12.25 0 0 1 83 95.25H67M33 95.25H17A12.25 12.25 0 0 1 4.75 83V67" fill="none" stroke="#f1f1f3" stroke-width="9.5"/><path d="M37.5 34.4v31.2L66 50z" fill="#ff6b4a" stroke="#ff6b4a" stroke-width="9" stroke-linejoin="round"/>`;
 
-const ICONE = `data:image/svg+xml,${encodeURIComponent(LOGO.replace("<svg ", '<svg xmlns="http://www.w3.org/2000/svg" '))}`;
+const LOGO = `<svg viewBox="0 0 100 100" width="28" height="28" aria-hidden="true">${DESSIN}</svg>`;
+
+// Sur fond sombre, pour rester lisible dans un onglet clair.
+const ICONE = `data:image/svg+xml,${encodeURIComponent(
+  `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><rect width="100" height="100" rx="22" fill="#1c1e21"/><g transform="translate(13 13) scale(.74)">${DESSIN}</g></svg>`,
+)}`;
 
 const STYLE = `
 *{box-sizing:border-box}
