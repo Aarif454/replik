@@ -1,40 +1,60 @@
-# Replik
+<p align="center">
+  <img src="docs/logo.svg" width="400" alt="Replik">
+</p>
 
-Enregistreur de clips de jeu pour Windows : léger, sans réseau social, sans pub.
-Il garde les dernières minutes en mémoire tournante, et une touche en fait un clip.
+<p align="center">
+  <b>Tes meilleurs moments de jeu, en une touche.</b><br>
+  Un enregistreur de clips pour Windows, léger, sans compte, sans pub et sans réseau social.
+</p>
 
-- **Clips :** une touche garde les 15 secondes à 5 minutes qui viennent de passer, jeu en plein écran ou en fenêtre.
-- **Son :** le jeu, le micro et les applications choisies (Discord, musique…), chacun avec son volume.
-- **Bibliothèque :** tri par date, jeu ou taille, recherche, titres, favoris, découpe avec aperçu.
-- **Partage :** copie légère pour Discord, ou lien valable 5 jours, sans compte pour celui qui regarde.
-- **Confirmation :** message animé à l'écran et son, réglables ou désactivables.
+<p align="center">
+  <img src="https://img.shields.io/badge/Windows-131416" alt="Windows">
+  <img src="https://img.shields.io/badge/Rust-131416" alt="Rust">
+  <img src="https://img.shields.io/badge/RAM-81_Mo-ff6b4a?labelColor=131416" alt="RAM : 81 Mo">
+</p>
 
-Une icône près de l'horloge enregistre ; la fenêtre ne sert qu'aux clips et aux réglages.
+<p align="center">
+  <a href="https://replik.replik-serveur.workers.dev"><b>Télécharger</b></a> ·
+  <a href="#-performances">Performances</a> ·
+  <a href="#-sécurité">Sécurité</a> ·
+  <a href="#-fabriquer-et-essayer-depuis-wsl">Développer</a>
+</p>
 
-## Objectifs
+---
 
-1. Aucun gel du jeu.
-2. Moins de 100 Mo de RAM, hors vidéo gardée.
-3. Pas moins de FPS qu'avec Medal.
+Replik garde en continu les dernières minutes de ta partie. Il vient de se passer quelque chose ? Appuie sur **Inser**, le clip est prêt.
 
-## Performances
+## ✨ Ce qu'il fait
 
-### Face à Medal
+| Fonction | En bref |
+|---|---|
+| 🎬 **Clips** | De 15 secondes à 5 minutes en arrière, jeu en plein écran ou en fenêtre |
+| 🎧 **Son** | Le jeu, ton micro et les applications choisies (Discord, musique…), chacun avec son volume |
+| 📚 **Bibliothèque** | Tri par date, jeu ou taille, recherche, titres et favoris |
+| ✂️ **Découpe** | Avec aperçu, presque instantanée : l'essentiel n'est pas réencodé |
+| 🔗 **Partage** | Copie légère pour Discord, ou lien valable 5 jours, sans compte pour celui qui regarde |
+| 🔔 **Confirmation** | Message animé et son, à régler ou à couper |
 
-Garry's Mod en solo, même parcours, 60 secondes par phase, sur RX 9070 XT, i7-14700F et 32 Go de RAM, le 24 décembre 2026.
+Une icône près de l'horloge enregistre. La fenêtre ne sert qu'aux clips et aux réglages.
 
-| | Medal | Replik | Sans enregistreur |
-|---|---|---|---|
+## ⚡ Performances
+
+Trois objectifs guident chaque choix : aucun gel du jeu, moins de 100 Mo de RAM, le moins de FPS perdus possible.
+
+### Comparaison avec Medal
+
+| | Medal | **Replik** | Sans enregistreur |
+|---|:---:|:---:|:---:|
 | RAM | 1550 Mo | **81 Mo** | |
 | Processeur (part d'un cœur) | 28 % | **8 %** | |
-| FPS moyens, chaque phase | 336, 335, 340 | **364, 400** | 436 |
+| FPS moyens, chaque phase | 336 · 335 · 340 | **364 · 400** | 436 |
 
-La RAM et le processeur sont des écarts nets. Les FPS sont à prendre avec prudence : une seule séance, Medal mesuré en premier,
-et ce jeu varie beaucoup d'une phase à l'autre. `outils/mesure.ps1` permet de refaire la comparaison.
+<sub>Garry's Mod en solo, même parcours, 60 secondes par phase, RX 9070 XT, i7-14700F, 32 Go de RAM, le 24 décembre 2026.
+La RAM et le processeur sont des écarts nets. Les FPS sont à prendre avec prudence : une seule séance, Medal mesuré en premier, et ce jeu varie beaucoup.</sub>
 
 ### Selon l'usage
 
-| | RAM |
+| Situation | RAM |
 |---|---|
 | Enregistrement, jeu seul | 75 à 85 Mo |
 | League of Legends avec micro et Discord | 95 Mo |
@@ -43,21 +63,23 @@ et ce jeu varie beaucoup d'une phase à l'autre. `outils/mesure.ps1` permet de r
 
 - Un clip de 5 minutes est prêt en une seconde environ : l'image n'est pas réencodée.
 - Le message à l'écran n'existe que pendant ses 3 secondes, et n'apparaît pas dans les clips.
-- La recherche et le tri prennent moins de 2 ms avec 2000 clips, pour 0,1 Mo de RAM.
-- Rien n'est mesuré sur carte NVIDIA pour l'instant.
+- La recherche et le tri prennent moins de 2 ms avec 2000 clips.
+- Mesuré sur carte AMD. Replik marche aussi sur NVIDIA, essayé par deux joueurs.
 
-### Ce que Replik ne fait pas
+## 🔒 Sécurité
 
-Pas de réseau social, de compte, de publicité ni de suivi : c'est voulu. Le montage se limite à la découpe.
+- **Rien n'est injecté ni lu dans les jeux**, et l'enregistreur n'utilise pas le réseau.
+- **Un clip reste sur le PC** tant qu'aucun lien n'est créé. L'adresse est tirée au hasard et s'éteint au bout de 5 jours, ou dès que le lien est retiré.
+- **Les mises à jour sont signées :** même avec la main sur le site, personne ne peut faire installer autre chose.
+- **Un clip reçu est traité comme un fichier inconnu :** nom nettoyé, index vérifié avant usage.
 
-## Sécurité
+## 🧩 Comment ça marche
 
-- Rien n'est injecté ni lu dans les jeux. L'enregistreur n'utilise pas le réseau.
-- Un clip ne part en ligne que si l'utilisateur crée un lien. L'adresse est tirée au hasard et s'éteint au bout de 5 jours, ou dès que le lien est retiré.
-- Les mises à jour sont signées : même avec la main sur le site, personne ne peut faire installer autre chose.
-- Un clip reçu est traité comme un fichier inconnu : nom nettoyé, index vérifié avant usage.
+L'image est capturée et compressée par la carte graphique, sans passer par la RAM. Les dernières minutes vont dans un fichier de taille fixe sur le disque, et la touche les transforme en clip.
 
-## Comment ça marche
+<details>
+<summary><b>Le rôle de chaque fichier</b></summary>
+<br>
 
 - `game.rs`, `games.rs` : quel jeu est devant, plein écran ou fenêtré, et son vrai nom. D'après la liste de jeux de Windows, les dossiers des boutiques et les choix de l'utilisateur, sans toucher au jeu.
 - `video.rs` : capture de la fenêtre du jeu par Windows (Windows Graphics Capture). Rien n'est injecté dans le jeu.
@@ -77,7 +99,9 @@ Pas de réseau social, de compte, de publicité ni de suivi : c'est voulu. Le mo
 - `install.rs` : installation, désinstallation et mises à jour. L'enregistreur n'utilise jamais le réseau : il lance `replik.exe --maj`, qui se termine aussitôt.
 - `settings.rs` : les réglages, dans `%LOCALAPPDATA%\Replik\reglages.txt`. La fenêtre écrit ce fichier, l'enregistreur le surveille.
 
-## Fabriquer et essayer (depuis WSL)
+</details>
+
+## 🔧 Fabriquer et essayer (depuis WSL)
 
 ```bash
 cargo test --target x86_64-unknown-linux-gnu   # logique pure
@@ -90,10 +114,10 @@ outils/essai.sh                                # capture une fenêtre de test
 Pour essayer sans toucher à ses réglages : variable `REPLIK_DONNEES` (autre dossier de données),
 `REPLIK_TITRE` (faire comme si la fenêtre qui porte ce titre était devant), `REPLIK_IMAGE` (dessiner la fenêtre dans un fichier `.ppm`,
 onglet réglages si le nom contient « reglages ») et `REPLIK_TAILLE` (`980x680`).
-`outils/mesure.ps1` compare les FPS d'un jeu sans enregistreur, avec Medal et avec Replik.
+`outils/mesure.ps1` compare les FPS d'un jeu avec et sans enregistreur.
 Le journal est dans `%LOCALAPPDATA%\Replik\replik.log`.
 
-## Le service de partage (`serveur/`)
+## ☁️ Le service de partage (`serveur/`)
 
 Un Worker Cloudflare, une base D1 et un espace R2, tous sur l'offre gratuite : https://replik.replik-serveur.workers.dev
 
@@ -109,7 +133,7 @@ npx wrangler d1 migrations apply replik --remote   # après un changement de la 
 node essai-en-ligne.mjs https://replik.replik-serveur.workers.dev ~/.config/replik/code-admin
 ```
 
-## Publier une version
+## 🚀 Publier une version
 
 Changer `version` dans `Cargo.toml`, puis `outils/publier.sh`. Les Replik installés la cherchent au démarrage puis toutes les 4 heures, et l'installent hors jeu.
 

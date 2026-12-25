@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 460 140" role="img" aria-label="Replik">
+  <style>
+    /* Le cadre s'ouvre une fois, comme le message « Clip enregistré » de l'application. */
+    @media (prefers-reduced-motion: no-preference) {
+      .gauche, .droite { animation: .7s .5s cubic-bezier(.3, 1.25, .5, 1) backwards }
+      .gauche { animation-name: gauche }
+      .droite { animation-name: droite }
+      .nom { animation: nom .45s .85s ease-out backwards }
+    }
+    @keyframes gauche { from { transform: translateX(160px) } }
+    @keyframes droite { from { transform: translateX(-160px) } }
+    @keyframes nom { from { opacity: 0; transform: translateX(14px) } }
+  </style>
+  <rect width="460" height="140" rx="30" fill="#131416"/>
+  <g fill="none" stroke="#f1f1f3" stroke-width="8.5">
+    <path class="gauche" d="M29.25 54.7V40.3A11 11 0 0 1 40.3 29.25H54.7M54.7 110.75H40.3A11 11 0 0 1 29.25 99.7V85.3"/>
+    <path class="droite" d="M405.3 29.25H419.7A11 11 0 0 1 430.75 40.3V54.7M430.75 85.3V99.7A11 11 0 0 1 419.7 110.75H405.3"/>
+  </g>
+  <path class="gauche" d="M58.75 56v28l25.6-14z" fill="#ff6b4a" stroke="#ff6b4a" stroke-width="8" stroke-linejoin="round"/>
+  <text class="nom" x="138" y="94" fill="#f1f1f3" font-family="'Segoe UI', system-ui, -apple-system, 'Helvetica Neue', Arial, sans-serif" font-size="70" font-weight="600" textLength="212" lengthAdjust="spacingAndGlyphs">Replik</text>
+</svg>
