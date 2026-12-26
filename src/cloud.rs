@@ -19,8 +19,12 @@ use crate::{cut, recode, share, system};
 pub struct Account {
     pub name: String,
     pub admin: bool,
+    /// Online for everyone, and the most there can be.
     pub used: u64,
     pub limit: u64,
+    /// Same, for this user alone.
+    pub own: u64,
+    pub share: u64,
 }
 
 /// Someone who may share too.
@@ -28,6 +32,8 @@ pub struct Account {
 pub struct Friend {
     pub id: String,
     pub name: String,
+    /// What they have online.
+    pub used: u64,
 }
 
 pub fn now() -> u64 {
@@ -86,12 +92,17 @@ pub fn account(code: &str) -> io::Result<Account> {
         admin: a["admin"] == true,
         used: a["utilise"].as_u64().unwrap_or(0),
         limit: a["limite"].as_u64().unwrap_or(1),
+        own: a["a_toi"].as_u64().unwrap_or(0),
+        share: a["part"].as_u64().unwrap_or(0),
     })
 }
 
 pub fn friends(code: &str) -> io::Result<Vec<Friend>> {
     let answer = call("GET", "/api/codes", Some(code), &[])?;
-    let read = |f: &serde_json::Value| Some(Friend { id: f["id"].as_str()?.into(), name: f["nom"].as_str()?.into() });
+    let read = |f: &serde_json::Value| {
+        let used = f["octets"].as_u64().unwrap_or(0);
+        Some(Friend { id: f["id"].as_str()?.into(), name: f["nom"].as_str()?.into(), used })
+    };
     Ok(answer["codes"].as_array().ok_or_else(strange)?.iter().filter_map(read).collect())
 }
 

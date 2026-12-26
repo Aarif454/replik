@@ -162,6 +162,37 @@ const essais = {
     sql("DELETE FROM envois");
   },
 
+  async "chacun a sa part, même avec des envois simultanés"() {
+    const { code } = await api(ADMIN, "POST", "/api/codes", { nom: "Gourmand" });
+    const { code: autre } = await api(ADMIN, "POST", "/api/codes", { nom: "Voisin" });
+    const r = await Promise.all(Array.from({ length: 6 }, () => api(code, "POST", "/api/clips", fiche(400_000_000))));
+    const acceptes = r.filter((x) => x.statut === 200);
+    assert.equal(acceptes.length, 3, "3 x 400 Mo tiennent dans 1,5 Go");
+    for (const x of r.filter((x) => x.statut !== 200)) {
+      assert.equal(x.statut, 507);
+      assert.match(x.erreur, /1,2 Go en ligne sur 1,5/);
+    }
+    const lui = await api(code, "GET", "/api/moi");
+    assert.deepEqual([lui.a_toi, lui.part], [1_200_000_000, 1_500_000_000]);
+    assert.equal((await api(code, "POST", "/api/clips", fiche(300_000_000))).statut, 200, "jusqu'au dernier octet");
+    // Les autres ne sont pas gênés, et l'administrateur voit qui prend quoi.
+    const chez = await api(autre, "POST", "/api/clips", fiche(1_500_000_000));
+    assert.equal(chez.statut, 200);
+    const { codes } = await api(ADMIN, "GET", "/api/codes");
+    const octets = Object.fromEntries(codes.map((c) => [c.nom, c.octets]));
+    assert.deepEqual([octets.Gourmand, octets.Voisin], [1_500_000_000, 1_500_000_000]);
+    const { part, limite } = await api(ADMIN, "GET", "/api/moi");
+    assert.equal(part, limite, "l'administrateur n'a que la limite commune");
+    // Un lien retiré ou expiré rend sa place.
+    assert.equal((await api(code, "DELETE", `/api/clips/${acceptes[0].id}`)).statut, 200);
+    assert.equal((await api(code, "POST", "/api/clips", fiche(400_000_000))).statut, 200);
+    sql("UPDATE clips SET expire = 1 WHERE taille >= 300000000");
+    assert.equal((await api(code, "GET", "/api/moi")).a_toi, 0);
+    assert.equal((await api(code, "POST", "/api/clips", fiche(1_000_000_000))).statut, 200);
+    sql("DELETE FROM clips WHERE taille >= 300000000");
+    sql("DELETE FROM envois");
+  },
+
   async "un espace plein de clips expirés se libère tout seul"() {
     sql(`INSERT INTO clips (id, code, jeu, pris, secondes, largeur, hauteur, taille, pret, cree, expire) VALUES ('PLEINPLEINPLEI', 'x', 'x', '', 1, 1, 1, 8999000000, 1, 1, 1)`);
     const { id, statut } = await api(ADMIN, "POST", "/api/clips", fiche(5_000_000));

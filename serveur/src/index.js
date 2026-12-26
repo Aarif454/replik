@@ -10,7 +10,9 @@ const DUREE = JOURS * JOUR;
 const ABANDON = JOUR / 4;
 /** Sous les 10 Go gratuits de Cloudflare : rien n'est jamais facturé. */
 const LIMITE = 9_000_000_000;
-const CLIP_MAX = 1_500_000_000;
+/** Ce qu'un invité peut avoir en ligne en même temps : personne ne prend la place des autres. */
+const PART = 1_500_000_000;
+const CLIP_MAX = PART;
 const IMAGE_MAX = 400_000;
 /** Par code et par jour. Les opérations aussi ont une limite gratuite. */
 const CLIPS_PAR_JOUR = 100;
@@ -116,6 +118,14 @@ async function compter(env, personne, taille) {
   }
 }
 
+const DE = "SELECT COALESCE(SUM(taille), 0) FROM clips WHERE code =";
+
+/** Ce que cette personne a en ligne, et ce qu'elle peut y avoir. */
+async function part(env, personne) {
+  const { octets } = await env.BASE.prepare(`SELECT (${DE} ?1 AND expire > ?2) AS octets`).bind(personne.empreinte, Date.now()).first();
+  return { a_toi: octets, part: personne.admin ? LIMITE : PART };
+}
+
 async function commencer(requete, env) {
   const personne = await auteur(requete, env);
   const d = await lireJson(requete);
@@ -123,11 +133,12 @@ async function commencer(requete, env) {
   const id = hasard(14);
   const maintenant = Date.now();
   // Vérifie et réserve la place d'un seul coup : deux envois en même temps ne
-  // peuvent pas dépasser la limite ensemble.
+  // peuvent pas dépasser une limite ensemble.
   const reservation = env.BASE.prepare(
     `INSERT INTO clips (id, code, jeu, pris, secondes, largeur, hauteur, taille, cree, expire)
      SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10
-     WHERE (SELECT COALESCE(SUM(taille + ?12), 0) FROM clips) + ?8 + ?12 <= ?11`,
+     WHERE (SELECT COALESCE(SUM(taille + ?12), 0) FROM clips) + ?8 + ?12 <= ?11
+       AND (${DE} ?2 AND expire > ?9) + ?8 <= ?13`,
   )
     .bind(
       id,
@@ -142,9 +153,15 @@ async function commencer(requete, env) {
       maintenant + DUREE,
       LIMITE,
       IMAGE_MAX,
+      personne.admin ? LIMITE : PART,
     );
   let reserve = await reservation.run();
   if (reserve.meta.changes !== 1) {
+    const sien = await part(env, personne);
+    if (sien.a_toi + taille > sien.part) {
+      const go = (n) => (n / 1e9).toFixed(1).replace(".", ",");
+      throw new Refus(507, `tu as déjà ${go(sien.a_toi)} Go en ligne sur ${go(sien.part)}, retire un lien ou attends qu'il expire`);
+    }
     // Le ménage de la nuit est peut-être en retard.
     await menage(env);
     reserve = await reservation.run();
@@ -228,15 +245,17 @@ async function retirer(requete, env, id) {
 async function moi(requete, env) {
   const personne = await auteur(requete, env);
   const { utilise } = await env.BASE.prepare("SELECT COALESCE(SUM(taille), 0) AS utilise FROM clips").first();
-  return json({ nom: personne.nom, admin: !!personne.admin, utilise, limite: LIMITE });
+  return json({ nom: personne.nom, admin: !!personne.admin, utilise, limite: LIMITE, ...(await part(env, personne)) });
 }
 
 async function codes(requete, env) {
   await auteur(requete, env, true);
   if (requete.method === "GET") {
     const { results } = await env.BASE.prepare(
-      "SELECT substr(empreinte, 1, 16) AS id, nom, cree FROM codes WHERE admin = 0 ORDER BY cree",
-    ).all();
+      `SELECT substr(empreinte, 1, 16) AS id, nom, cree, (${DE} empreinte AND expire > ?) AS octets FROM codes WHERE admin = 0 ORDER BY cree`,
+    )
+      .bind(Date.now())
+      .all();
     return json({ codes: results });
   }
   const nom = texte((await lireJson(requete)).nom, 40);

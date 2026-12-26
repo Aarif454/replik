@@ -123,7 +123,7 @@ Un Worker Cloudflare, une base D1 et un espace R2, tous sur l'offre gratuite : h
 
 - Envoyer demande un code, dont le service ne garde que l'empreinte. L'administrateur crée ceux de ses amis dans les réglages de Replik.
 - Regarder ou télécharger demande seulement le lien. Il expire au bout de 5 jours (`JOURS` dans `src/index.js`).
-- Au-delà de 9 Go en tout (`LIMITE`), les envois sont refusés : l'offre gratuite s'arrête à 10 Go.
+- Chaque invité peut avoir 1,5 Go en ligne à la fois (`PART`), et tout le monde ensemble 9 Go (`LIMITE`) : l'offre gratuite s'arrête à 10 Go.
 
 ```bash
 cd serveur && npm install

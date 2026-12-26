@@ -1592,9 +1592,11 @@ fn sharing_rows(
         None => "Vérification…".to_string(),
         Some(Err((e, _))) => format!("Problème : {e}"),
         Some(Ok((a, _))) => {
-            let who = if a.admin { String::new() } else { format!(" pour {}", a.name) };
-            let used = format!("{:.1}", a.used as f64 / 1e9).replace('.', ",");
-            format!("Activé{who} · {used} Go utilisés sur {:.0}, tous ensemble", a.limit as f64 / 1e9)
+            if a.admin {
+                format!("Activé · {} en ligne sur {}, tous ensemble", library::size(a.used), library::size(a.limit))
+            } else {
+                format!("Activé pour {} · {} en ligne sur {}", a.name, library::size(a.own), library::size(a.share))
+            }
         }
     };
     let admin = matches!(account, Some(Ok((a, _))) if a.admin);
@@ -1614,7 +1616,11 @@ fn sharing_rows(
             }
         });
         for friend in friends {
-            row(ui, &friend.name, "Peut créer des liens", |ui| {
+            let help = match friend.used {
+                0 => "Peut créer des liens, rien en ligne".to_string(),
+                used => format!("Peut créer des liens · {} en ligne", library::size(used)),
+            };
+            row(ui, &friend.name, &help, |ui| {
                 if ui.button("Retirer").on_hover_text("Ses liens déjà créés marchent jusqu'à leur fin").clicked() {
                     wish = Some(Wish::Forget(friend.clone()));
                 }
