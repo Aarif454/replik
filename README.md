@@ -30,7 +30,7 @@ Replik garde en continu les dernières minutes de ta partie. Il vient de se pass
 |---|---|
 | 🎬 **Clips** | De 15 secondes à 5 minutes en arrière, jeu en plein écran ou en fenêtre |
 | 🎧 **Son** | Le jeu, ton micro et les applications choisies (Discord, musique…), chacun avec son volume |
-| 🎙️ **Micro** | Au choix : bruit de fond enlevé, micro coupé quand tu ne parles pas |
+| 🎙️ **Micro** | Au choix : bruit de fond enlevé, micro coupé quand tu ne parles pas, avec jauge en direct et test |
 | 📚 **Bibliothèque** | Tri par date, jeu ou taille, recherche, titres et favoris |
 | ✂️ **Découpe** | Avec aperçu, presque instantanée : l'essentiel n'est pas réencodé |
 | 🔗 **Partage** | Copie légère pour Discord, ou lien valable 5 jours, sans compte pour celui qui regarde |
@@ -88,6 +88,8 @@ L'image est capturée et compressée par la carte graphique, sans passer par la 
 - `encoder.rs` : compression H.264 par la carte graphique (AMD, NVIDIA ou Intel), sans repasser par la RAM.
 - `audio.rs`, `timeline.rs` et `programs.rs` : le jeu, le micro et les applications choisies (Discord…), chacun sur sa piste, plus une piste qui mélange tout. Le son reste brut sur le disque et n'est compressé qu'au moment du clip : le compresseur de Windows prend 11 Mo par piste.
 - `voice.rs` : le nettoyage du micro, quand un clip s'écrit. Le bruit est reconnu par RNNoise ([nnnoiseless](https://github.com/jneem/nnnoiseless), licence BSD), et le micro s'ouvre un peu avant la voix pour ne pas couper les mots.
+- `mic.rs` : la jauge et le test du micro dans les réglages. Le micro n'est écouté que pendant que cette page est devant, et rien n'est écrit sur le disque.
+- `news.rs` : les nouveautés de chaque version, montrées une fois après une mise à jour.
 - `ring.rs` : les dernières minutes vont dans un fichier de taille fixe sur le disque.
 - `clip.rs` et `mp4.rs` : écriture du clip, sans ré-encodage.
 - `app.rs` et `tray.rs` : l'enregistreur, qui reste ouvert, et son icône.
@@ -115,6 +117,7 @@ outils/essai.sh                                # capture une fenêtre de test
 `replik.exe` démarre l'enregistreur et ouvre la fenêtre. Touche **Inser** pour enregistrer un clip.
 `replik.exe --aide` liste les options d'essai, qui ignorent les réglages.
 Pour essayer sans toucher à ses réglages : variable `REPLIK_DONNEES` (autre dossier de données),
+`REPLIK_MICRO` (prendre le son du programme qui a ce numéro à la place du micro),
 `REPLIK_TITRE` (faire comme si la fenêtre qui porte ce titre était devant), `REPLIK_IMAGE` (dessiner la fenêtre dans un fichier `.ppm`,
 onglet réglages si le nom contient « reglages ») et `REPLIK_TAILLE` (`980x680`).
 `outils/mesure.ps1` compare les FPS d'un jeu avec et sans enregistreur.
@@ -138,7 +141,7 @@ node essai-en-ligne.mjs https://replik.replik-serveur.workers.dev ~/.config/repl
 
 ## 🚀 Publier une version
 
-Changer `version` dans `Cargo.toml`, puis `outils/publier.sh`. Les Replik installés la cherchent au démarrage puis toutes les 4 heures, et l'installent hors jeu.
+Changer `version` dans `Cargo.toml`, écrire les nouveautés dans `src/news.rs` (un test le vérifie), puis `outils/publier.sh`. Les Replik installés la cherchent au démarrage puis toutes les 4 heures, et l'installent hors jeu.
 
 Deux fichiers ne sont **pas** dans ce dépôt et doivent être sauvegardés : `~/.config/replik/maj.pem` (signe les mises à jour,
 sans elle les Replik installés n'en acceptent plus aucune) et `~/.config/replik/code-admin` (accès administrateur).

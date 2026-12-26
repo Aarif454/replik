@@ -129,11 +129,25 @@ mod play {
             let own = if chosen { std::fs::read(path()).ok().and_then(|d| Sound::read(&d)) } else { None };
             let Some(mut sound) = own.or_else(|| Sound::read(OURS)) else { return };
             sound.scale(strength(volume));
-            let data = sound.wav();
+            sound.play();
+        });
+    }
+
+    impl Sound {
+        /// Until its end, or until another one.
+        pub fn play(&self) {
+            let data = self.wav();
             unsafe {
                 let _ = PlaySoundA(PCSTR(data.as_ptr()), None, SND_MEMORY | SND_SYNC | SND_NODEFAULT);
             }
-        });
+        }
+    }
+
+    /// Stops the sound being played.
+    pub fn hush() {
+        unsafe {
+            let _ = PlaySoundA(PCSTR::null(), None, Default::default());
+        }
     }
 
     /// Keeps a copy of this sound: the file of the user can then go away.

@@ -8,7 +8,7 @@ use crate::voice::Filter;
 
 pub const SECONDS: std::ops::RangeInclusive<u32> = 15..=300;
 /// Decibels under the loudest possible sound.
-pub const MIC_FLOOR: std::ops::RangeInclusive<u32> = 20..=70;
+pub const MIC_FLOOR: std::ops::RangeInclusive<u32> = 0..=100;
 
 /// Without Nitro, with Nitro Basic, with Nitro (1000 for some accounts).
 pub const DISCORD_SIZES: [u32; 3] = [20, 50, 500];
@@ -84,7 +84,7 @@ impl Settings {
             mic_volume: 100,
             mic_clean: false,
             mic_gate: false,
-            mic_floor: 55,
+            mic_floor: 60,
             apps: vec![App { name: DISCORD.into(), on: true, volume: 100 }],
             height: 1080,
             megabits: 10,

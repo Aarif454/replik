@@ -10,6 +10,7 @@ mod library;
 mod links;
 mod logo;
 mod mp4;
+mod news;
 mod programs;
 mod ring;
 mod settings;
@@ -34,6 +35,8 @@ mod game;
 mod http;
 #[cfg(windows)]
 mod install;
+#[cfg(windows)]
+mod mic;
 #[cfg(windows)]
 mod player;
 #[cfg(windows)]

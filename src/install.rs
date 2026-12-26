@@ -17,6 +17,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, Interface, PCWSTR, w};
 
 use crate::links::Release;
+use crate::news::Note;
 use crate::{http, system};
 
 /// Public half of the key that signs the releases. The other half never leaves
@@ -82,8 +83,8 @@ fn set(key: &str, name: Option<&str>, value: &str) {
 }
 
 /// Tells Windows about Replik: links, start menu, list of programs. Done at each
-/// start, so that an update can add something.
-pub fn register() {
+/// start, so that an update can add something. True right after an update.
+pub fn register() -> bool {
     let exe = installed_exe();
     if suffix().is_none() && system::starts_with_windows() {
         // It may still point to an older copy, somewhere else.
@@ -107,10 +108,31 @@ pub fn register() {
         // On a thread of its own: it needs another kind of COM than the recorder.
         let _ = std::thread::spawn(move || unsafe { make_shortcut(&exe).is_ok() }).join();
     }
-    if before != env!("CARGO_PKG_VERSION") {
-        // Not worth a wait at the start.
-        std::thread::spawn(refresh_icon);
+    if before == env!("CARGO_PKG_VERSION") {
+        return false;
     }
+    // Not worth a wait at the start.
+    std::thread::spawn(refresh_icon);
+    // Several updates may go by before the user opens the window.
+    if !before.is_empty() && !news_path().exists() {
+        let _ = fs::write(news_path(), &before);
+    }
+    !before.is_empty()
+}
+
+/// Holds the last version whose news the user has seen, after an update.
+fn news_path() -> PathBuf {
+    crate::system::data_folder().join("nouveautes.txt")
+}
+
+/// What is new for the user, if anything.
+pub fn unread() -> Option<&'static [Note]> {
+    let notes = crate::news::since(&fs::read_to_string(news_path()).ok()?);
+    (!notes.is_empty()).then_some(notes)
+}
+
+pub fn all_read() {
+    let _ = fs::remove_file(news_path());
 }
 
 /// The version that was here at the last start.
@@ -260,7 +282,7 @@ pub fn uninstall() {
     // One by one: this folder belongs to Replik, but nothing else should go if
     // someone put their own files there.
     let data = system::data_folder();
-    for name in ["reglages.txt", "liens.txt", "retraits.txt", "ordres.txt", "replik.log", "maj.log"] {
+    for name in ["reglages.txt", "liens.txt", "retraits.txt", "ordres.txt", "replik.log", "maj.log", "nouveautes.txt"] {
         let _ = fs::remove_file(data.join(name));
     }
     for name in ["discord", "envoi"] {

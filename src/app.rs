@@ -435,12 +435,17 @@ pub fn run() -> Result<()> {
                 }
                 return Ok(());
             }
-            if install::installed() {
-                install::forget_old_versions();
-                install::register();
-            }
             let watch = Watch::new();
             let settings = system::load_settings();
+            if install::installed() {
+                install::forget_old_versions();
+                if install::register() && settings.toast {
+                    unsafe {
+                        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+                        toast::show("Replik mis à jour", true, GetForegroundWindow().0 as isize);
+                    }
+                }
+            }
             if watch.seen.is_none() {
                 let _ = settings.save(&watch.path);
             }

@@ -137,6 +137,34 @@ unsafe fn mic_client() -> Result<IAudioClient> {
     }
 }
 
+unsafe fn open_mic(volume: f32, event: HANDLE) -> Result<Source> {
+    // Test helper: the sound of a program instead of someone's real voice.
+    if let Some(pid) = std::env::var("REPLIK_MICRO").ok().and_then(|p| p.parse().ok()) {
+        return unsafe { Source::start(process_client(pid)?, None, AUDCLNT_STREAMFLAGS_LOOPBACK, event, volume) };
+    }
+    unsafe { Source::start(mic_client()?, None, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, event, volume) }
+}
+
+/// Gives the sound of the microphone as it comes, in stereo, until `stop`.
+pub fn listen(stop: &AtomicBool, mut heard: impl FnMut(&[i16])) -> Result<()> {
+    unsafe {
+        let event = CreateEventW(None, false, false, None)?;
+        let mut run = || {
+            let mut source = open_mic(1.0, event)?;
+            while !stop.load(Relaxed) {
+                WaitForSingleObject(event, 50);
+                while source.packet()?.is_some() {
+                    heard(&source.samples);
+                }
+            }
+            Ok(())
+        };
+        let result = run();
+        let _ = CloseHandle(event);
+        result
+    }
+}
+
 struct Source {
     client: IAudioClient,
     capture: IAudioCaptureClient,
@@ -175,22 +203,30 @@ impl Source {
     }
 
     unsafe fn read(&mut self, epoch: i64) -> Result<()> {
+        while let Some(time) = unsafe { self.packet()? } {
+            self.timeline.place(time.map(|t| position(t - epoch)), &self.samples);
+        }
+        Ok(())
+    }
+
+    /// Puts what was just captured in `samples`, and gives its time if Windows
+    /// knows it. `None` when there is nothing new.
+    unsafe fn packet(&mut self) -> Result<Option<Option<i64>>> {
         unsafe {
-            while self.capture.GetNextPacketSize()? > 0 {
-                let (mut data, mut count, mut flags, mut time) = (std::ptr::null_mut(), 0, 0, 0u64);
-                self.capture.GetBuffer(&mut data, &mut count, &mut flags, None, Some(&mut time))?;
-                let known = flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR.0 as u32 == 0 && time > 0;
-                let position = known.then(|| position(time as i64 - epoch));
-                if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 {
-                    self.samples.clear();
-                    self.samples.resize(count as usize * 2, 0);
-                } else {
-                    self.convert(data, count as usize);
-                }
-                self.timeline.place(position, &self.samples);
-                self.capture.ReleaseBuffer(count)?;
+            if self.capture.GetNextPacketSize()? == 0 {
+                return Ok(None);
             }
-            Ok(())
+            let (mut data, mut count, mut flags, mut time) = (std::ptr::null_mut(), 0, 0, 0u64);
+            self.capture.GetBuffer(&mut data, &mut count, &mut flags, None, Some(&mut time))?;
+            if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 {
+                self.samples.clear();
+                self.samples.resize(count as usize * 2, 0);
+            } else {
+                self.convert(data, count as usize);
+            }
+            self.capture.ReleaseBuffer(count)?;
+            let known = flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR.0 as u32 == 0 && time > 0;
+            Ok(Some(known.then_some(time as i64)))
         }
     }
 
@@ -342,9 +378,7 @@ impl Voice {
     unsafe fn open(&mut self, format: Option<WAVEFORMATEXTENSIBLE>, event: HANDLE) {
         let source = unsafe {
             match self.kind {
-                Kind::Mic => {
-                    mic_client().and_then(|c| Source::start(c, None, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, event, self.volume))
-                }
+                Kind::Mic => open_mic(self.volume, event),
                 Kind::Game(pid) | Kind::App(Some(pid)) => {
                     process_client(pid).and_then(|c| Source::start(c, format, AUDCLNT_STREAMFLAGS_LOOPBACK, event, self.volume))
                 }

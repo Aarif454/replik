@@ -18,8 +18,10 @@ use crate::cut::Progress;
 use crate::editor::{Editor, Outcome};
 use crate::library::{self, Favorites, Filter, Item, Search, Sort};
 use crate::links::{self, Link, Order};
+use crate::mic::Live;
+use crate::news::{self, Note};
 use crate::settings::{self, App, DISCORD_SIZES, GameChoice, QUALITIES, Settings};
-use crate::{chime, recode, share, system, toast};
+use crate::{chime, install, recode, share, system, toast, voice};
 
 const BACK: Color32 = Color32::from_rgb(0x13, 0x14, 0x16);
 pub const CARD: Color32 = Color32::from_rgb(0x1C, 0x1E, 0x21);
@@ -48,6 +50,11 @@ const PAGE: usize = 60;
 const PICTURES: usize = 48;
 const CONTROLS: f32 = 300.0;
 const SWITCH: Vec2 = vec2(42.0, 24.0);
+/// Under and over the level that opens the microphone.
+const MUTED: Color32 = Color32::from_rgb(0xE5, 0xB4, 0x4B);
+const HEARD: Color32 = Color32::from_rgb(0x4C, 0xB8, 0x6B);
+/// How long the user talks to try the microphone.
+const TRY: Duration = Duration::from_secs(5);
 
 pub fn semibold(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("semibold".into()))
@@ -239,8 +246,22 @@ enum News {
     Words(String),
 }
 
+/// The user tries the microphone.
+enum Trial {
+    Talking(Instant),
+    /// Hears it back, until then.
+    Hearing(Instant),
+}
+
 struct Window {
     tab: Tab,
+    /// Listens to the microphone, only for the settings.
+    live: Option<Live>,
+    /// What the gauge shows, in decibels above -100.
+    level: f32,
+    trial: Option<Trial>,
+    /// What is new in this version, until the user has read it.
+    notes: Option<&'static [Note]>,
     settings: Settings,
     saved: Settings,
     autostart: bool,
@@ -387,6 +408,10 @@ impl Window {
         let tab = if picture.as_ref().is_some_and(|p| p.contains("reglages")) { Tab::Settings } else { Tab::Clips };
         Self {
             tab,
+            live: None,
+            level: 0.0,
+            trial: None,
+            notes: install::unread(),
             saved: settings.clone(),
             autostart: system::starts_with_windows(),
             logo: ctx.load_texture("logo", logo, TextureOptions::LINEAR),
@@ -499,6 +524,10 @@ impl Window {
                 self.open = crate::game::open_programs();
             }
             self.follow_update(ctx);
+            // The recorder, once updated, may leave them after this window opened.
+            if self.notes.is_none() {
+                self.notes = install::unread();
+            }
             let now = cloud::now();
             self.links.retain(|l| l.expires > now);
             if Instant::now() >= self.retry && !self.settings.code.is_empty() {
@@ -710,6 +739,109 @@ impl Window {
         }
         if let Err(e) = self.favorites.renamed(clip, &to).and(cloud::renamed(clip, &to)) {
             self.notice = Some((format!("Clip renommé, mais pas partout : {e}"), Instant::now()));
+        }
+    }
+
+    /// Opens the microphone only while the gauge or a try needs it.
+    fn follow_mic(&mut self, ctx: &Context) {
+        let page = self.tab == Tab::Settings && self.settings.mic && self.picture.is_none();
+        // Never behind a game.
+        let gauge = page && self.settings.mic_gate && ctx.input(|i| i.focused);
+        if !page && matches!(self.trial, Some(Trial::Talking(_))) {
+            self.trial = None;
+        }
+        let ended = match self.trial {
+            Some(Trial::Talking(since)) => since.elapsed() >= TRY,
+            Some(Trial::Hearing(until)) => Instant::now() >= until,
+            None => false,
+        };
+        if ended {
+            self.next_step();
+        }
+        if !gauge && !matches!(self.trial, Some(Trial::Talking(_))) {
+            self.live = None;
+            self.level = 0.0;
+        } else if self.live.is_none() {
+            self.live = Some(Live::start());
+        }
+        if let Some(live) = &self.live {
+            // Goes up at once and comes down slowly, to be read.
+            let fall = 45.0 * ctx.input(|i| i.stable_dt).min(0.1);
+            self.level = live.level().max(self.level - fall);
+        }
+        if self.live.is_some() || self.trial.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(33));
+        }
+        if self.picture.is_some() {
+            self.level = 58.0;
+        }
+    }
+
+    /// Talks, then hears it back, then nothing.
+    fn next_step(&mut self) {
+        self.trial = match self.trial.take() {
+            None => {
+                let live = self.live.get_or_insert_with(Live::start);
+                live.record();
+                Some(Trial::Talking(Instant::now()))
+            }
+            Some(Trial::Talking(_)) => {
+                let tape = self.live.as_ref().map(Live::tape).unwrap_or_default();
+                let volume = self.settings.mic_volume as f32 / 100.0;
+                let samples = voice::kept(&tape, volume, self.settings.voice());
+                let silent = |s: &[i16]| s.iter().all(|s| *s == 0);
+                let problem = match () {
+                    _ if silent(&tape) => Some("Aucun son reçu : ton micro est peut-être coupé ou débranché"),
+                    _ if silent(&samples) => Some("Ta voix n'a pas atteint le vert : mets le curseur plus à gauche"),
+                    _ => None,
+                };
+                if let Some(problem) = problem {
+                    self.notice = Some((problem.into(), Instant::now()));
+                    None
+                } else {
+                    let sound = chime::Sound { rate: crate::clip::AUDIO_RATE, channels: 2, samples };
+                    let length = Duration::from_secs_f32(sound.samples.len() as f32 / 2.0 / sound.rate as f32);
+                    std::thread::spawn(move || sound.play());
+                    Some(Trial::Hearing(Instant::now() + length))
+                }
+            }
+            Some(Trial::Hearing(until)) => {
+                if Instant::now() < until {
+                    chime::hush();
+                }
+                None
+            }
+        };
+    }
+
+    /// What this version brings, over the rest of the window.
+    fn tell_news(&mut self, ctx: &Context) {
+        let Some(notes) = self.notes else { return };
+        let frame = Frame::new().fill(CARD).corner_radius(14).inner_margin(Margin::same(26));
+        let answer = Modal::new(Id::unique("nouveautes")).frame(frame).show(ctx, |ui| {
+            ui.set_width(420.0);
+            ui.label(RichText::new("Quoi de neuf ?").font(semibold(21.0)));
+            ui.add_space(4.0);
+            let room = (ctx.content_rect().height() - 220.0).max(120.0);
+            ScrollArea::vertical().max_height(room).show(ui, |ui| {
+                for (version, lines) in notes {
+                    ui.add_space(8.0);
+                    ui.label(RichText::new(format!("Version {version}")).font(semibold(13.0)).color(ACCENT));
+                    for line in *lines {
+                        ui.horizontal_top(|ui| {
+                            let (dot, _) = ui.allocate_exact_size(vec2(6.0, 20.0), Sense::hover());
+                            ui.painter().circle_filled(dot.center(), 2.5, WEAK);
+                            ui.add(Label::new(*line).wrap());
+                        });
+                    }
+                }
+            });
+            ui.add_space(14.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| primary(ui, "C'est noté").clicked()).inner
+        });
+        if answer.inner || answer.should_close() {
+            self.notes = None;
+            install::all_read();
         }
     }
 
@@ -946,7 +1078,7 @@ impl Window {
         ScrollArea::vertical().auto_shrink(false).content_margin(Margin::symmetric(24, 20)).show(ui, |ui| {
             let width = ui.available_width().min(700.0);
             ui.vertical_centered(|ui| ui.allocate_ui_with_layout(vec2(width, 0.0), Layout::top_down(Align::Min), |ui| {
-                let mut wish = None;
+                let (mut wish, mut step, mut read) = (None, false, false);
                 let s = &mut self.settings;
                 section(ui, "Clip", |ui| {
                     let help = format!("Environ {} Mo par clip", s.clip_megabytes());
@@ -1036,13 +1168,23 @@ impl Window {
                         row(ui, "Enlever le bruit de fond", "Souffle, ventilateur, clavier…", |ui| {
                             toggle(ui, &mut s.mic_clean, "Enlever le bruit de fond");
                         });
-                        let help = if s.mic_gate { "Plus à droite, il garde aussi une voix douce" } else { "Il se rouvre dès que tu parles" };
+                        let help = if s.mic_gate { "Règle-le pour que ta voix passe au vert" } else { "Il se rouvre dès que tu parles" };
                         row(ui, "Couper le micro quand je ne parle pas", help, |ui| {
                             toggle(ui, &mut s.mic_gate, "Couper le micro quand je ne parle pas");
-                            if s.mic_gate {
-                                slider(ui, &mut s.mic_floor, settings::MIC_FLOOR, "Sensibilité du micro", |n| format!("−{n} dB"));
-                            }
                         });
+                        if s.mic_gate {
+                            gauge(ui, &mut s.mic_floor, self.level);
+                        }
+                        let (help, button) = match self.trial {
+                            _ if self.live.as_ref().is_some_and(Live::broken) => ("Micro introuvable, ou bloqué par Windows".into(), "Tester"),
+                            None => ("Parle 5 secondes, puis réécoute-toi".into(), "Tester"),
+                            Some(Trial::Talking(since)) => {
+                                let left = TRY.saturating_sub(since.elapsed()).as_secs_f32().ceil();
+                                (format!("Parle, je t'écoute… {left} s"), "Réécouter")
+                            }
+                            Some(Trial::Hearing(_)) => ("Voilà ce que tes clips garderont".to_string(), "Arrêter"),
+                        };
+                        row(ui, "Tester mon micro", &help, |ui| step = ui.button(button).clicked());
                     }
                     let mut removed = None;
                     for (i, app) in s.apps.iter_mut().enumerate() {
@@ -1153,8 +1295,16 @@ impl Window {
                         }
                     });
                     let version = concat!("Version ", env!("CARGO_PKG_VERSION"));
-                    row(ui, version, "Les mises à jour s'installent toutes seules, jamais pendant un jeu", |_| {});
+                    row(ui, version, "Les mises à jour s'installent toutes seules, jamais pendant un jeu", |ui| {
+                        read = ui.button("Nouveautés").clicked();
+                    });
                 });
+                if step {
+                    self.next_step();
+                }
+                if read {
+                    self.notes = Some(news::NOTES);
+                }
                 let ctx = ui.ctx().clone();
                 match wish {
                     Some(Wish::Join(code)) => {
@@ -1223,6 +1373,7 @@ impl eframe::App for Window {
         let ctx = ui.ctx().clone();
         self.receive(&ctx);
         self.listen_for_key(&ctx);
+        self.follow_mic(&ctx);
         let bar = Frame::new().fill(CARD).inner_margin(Margin::symmetric(24, 0));
         Panel::top("entete").exact_size(56.0).frame(bar).show_separator_line(false).show(ui, |ui| self.header(ui));
         CentralPanel::no_frame().frame(Frame::new().fill(BACK)).show(ui, |ui| match self.tab {
@@ -1268,6 +1419,7 @@ impl eframe::App for Window {
                 });
             });
         }
+        self.tell_news(&ctx);
         self.save(&ctx);
         self.photograph(&ctx);
     }
@@ -1690,6 +1842,52 @@ fn slider(ui: &mut Ui, value: &mut u32, range: std::ops::RangeInclusive<u32>, na
     ui.spacing_mut().interact_size.y = 18.0;
     let answer = ui.add(Slider::new(value, range).show_value(false));
     answer.widget_info(|| WidgetInfo::slider(true, *value as f64, name));
+}
+
+/// How loud the voice is, from -100 to 0 decibels, and the level that opens the
+/// microphone, that the user moves. `floor` is the opposite of that level.
+fn gauge(ui: &mut Ui, floor: &mut u32, level: f32) {
+    let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::hover());
+    // The handle may go past the start of the line, which begins under the words.
+    let rail = area.with_max_x(area.right() - 76.0).with_min_x(area.left() - 8.0);
+    ui.painter().text(area.right_center(), Align2::RIGHT_CENTER, format!("−{floor} dB"), FontId::proportional(14.5), TEXT);
+    let below = ui.painter().add(Shape::Noop);
+    let mut ui = ui.new_child(UiBuilder::new().max_rect(rail).layout(Layout::left_to_right(Align::Center)).id_salt("jauge"));
+    ui.spacing_mut().slider_width = rail.width();
+    ui.spacing_mut().interact_size.y = 20.0;
+    ui.visuals_mut().slider_trailing_fill = false;
+    // Only its moves are kept: everything is drawn here.
+    let looks = &mut ui.visuals_mut().widgets;
+    for look in [&mut looks.inactive, &mut looks.hovered, &mut looks.active] {
+        (look.bg_fill, look.fg_stroke, look.bg_stroke) = (Color32::TRANSPARENT, Stroke::NONE, Stroke::NONE);
+    }
+    let most = *settings::MIC_FLOOR.end();
+    let mut value = most - (*floor).min(most);
+    let answer = ui.add(Slider::new(&mut value, settings::MIC_FLOOR).show_value(false));
+    answer.widget_info(|| WidgetInfo::slider(true, value as f64 - most as f64, "Niveau qui ouvre le micro"));
+    *floor = most - value;
+
+    // As the slider places its handle.
+    let line = answer.rect.x_range().shrink(answer.rect.height() / 2.5);
+    let place = |v: f32| lerp(line.min..=line.max, (v / most as f32).clamp(0.0, 1.0));
+    let (limit, now) = (place(value as f32), place(level));
+    let part = |from: f32, to: f32, color: Color32| {
+        let area = Rect::from_x_y_ranges(from..=to.max(from), Rangef::point(answer.rect.center().y).expand(3.0));
+        Shape::rect_filled(area, 3.0, color)
+    };
+    let mut shapes = vec![part(line.min, limit, MUTED.gamma_multiply(0.3)), part(limit, line.max, HEARD.gamma_multiply(0.3))];
+    if level > 0.0 {
+        shapes.push(part(line.min, now.min(limit), MUTED));
+        if now > limit {
+            shapes.push(part(limit, now, HEARD));
+        }
+    }
+    ui.painter().set(below, shapes);
+    let handle = pos2(limit, answer.rect.center().y);
+    ui.painter().circle_filled(handle, 8.5, TEXT);
+    if answer.has_focus() {
+        ui.painter().circle_stroke(handle, 11.0, Stroke::new(1.5, ACCENT));
+    }
 }
 
 fn toggle(ui: &mut Ui, on: &mut bool, name: &str) -> bool {

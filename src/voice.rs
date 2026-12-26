@@ -43,6 +43,10 @@ pub struct Voice {
     waiting: VecDeque<(Vec<f32>, bool)>,
     /// Frames of pure silence in a row, as when the headset is muted.
     silent: usize,
+    /// How loud the last frames were, and the loudest that `SPEECH` of them
+    /// in a row have been: what opens the microphone.
+    levels: [f32; SPEECH],
+    loudest: f32,
     /// Frames before the microphone closes.
     open: usize,
     gain: f32,
@@ -58,6 +62,8 @@ impl Voice {
             before: None,
             waiting: VecDeque::new(),
             silent: 0,
+            levels: [0.0; SPEECH],
+            loudest: 0.0,
             open: 0,
             gain: if filter.floor.is_some() { 0.0 } else { 1.0 },
             ready: VecDeque::new(),
@@ -73,6 +79,14 @@ impl Voice {
         let frames = input.chunks_exact(FRAME);
         self.input.extend(frames.remainder());
         frames.for_each(|frame| self.frame(frame));
+    }
+
+    /// Only tells how loud the voice is, to compare with `Filter::floor`.
+    pub fn measure(&mut self, stereo: &[i16]) -> Option<f32> {
+        self.push(stereo);
+        let heard = !self.ready.is_empty();
+        self.ready.clear();
+        heard.then(|| std::mem::take(&mut self.loudest))
     }
 
     /// Lets the last samples out, once everything has been pushed.
@@ -102,6 +116,9 @@ impl Voice {
         let Some(before) = self.before.replace(frame.to_vec()) else { return };
         // Judged without its noise, so that a fan never counts as a voice.
         let level = (clean.iter().map(|s| s * s).sum::<f32>() / FRAME as f32).sqrt();
+        self.levels.rotate_left(1);
+        self.levels[SPEECH - 1] = level;
+        self.loudest = self.loudest.max(self.levels.iter().copied().fold(f32::MAX, f32::min));
         let loud = self.filter.floor.is_none_or(|floor| level >= floor);
         self.waiting.push_back((if self.filter.clean { clean } else { before }, loud));
         if self.waiting.len() <= AHEAD {
@@ -115,6 +132,18 @@ impl Voice {
             self.ready.push_back(sample * self.gain);
         }
     }
+}
+
+/// The whole sound of a microphone as a clip would keep it.
+pub fn kept(stereo: &[i16], volume: f32, filter: Filter) -> Vec<i16> {
+    let mut sound: Vec<i16> = stereo.iter().map(|s| (*s as f32 * volume) as i16).collect();
+    if filter.active() {
+        let mut voice = Voice::new(filter);
+        voice.push(&sound);
+        voice.finish();
+        voice.take(&mut sound);
+    }
+    sound
 }
 
 /// The network only tells a breath of air from a voice once it has heard a voice,
@@ -203,6 +232,16 @@ mod tests {
         assert!(level(&clean[SECOND * 2..]) < level(&noise) / 10.0);
         let cut = through(Filter { clean: false, floor: Some(100.0) }, &noise);
         assert!(cut[SECOND * 2..].iter().all(|s| *s == 0));
+    }
+
+    #[test]
+    fn the_gauge_agrees_with_the_microphone() {
+        let sound = vowel(0, SECOND, SECOND, 400.0);
+        let mut meter = Voice::new(Filter::default());
+        let level = sound.chunks(960).filter_map(|s| meter.measure(s)).fold(0.0, f32::max);
+        let cut = |floor| kept(&sound, 1.0, Filter { clean: false, floor: Some(floor) }).iter().all(|s| *s == 0);
+        assert!(level > 100.0 && !cut(level * 0.99) && cut(level * 1.01), "{level}");
+        assert_eq!(kept(&[100, -100], 2.0, Filter::default()), [200, -200]);
     }
 
     #[test]
