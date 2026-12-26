@@ -17,7 +17,7 @@ use windows::Win32::System::Threading::*;
 use windows::Win32::System::Variant::VT_BLOB;
 use windows::core::{IUnknown, Interface, Ref, Result, implement};
 
-use crate::clip::{AUDIO_FRAME, AUDIO_RATE};
+use crate::clip::{AUDIO_FRAME, AUDIO_RATE, MIC};
 use crate::programs;
 use crate::timeline::{Timeline, downmix, makeup};
 
@@ -41,7 +41,7 @@ pub struct Config {
 impl Config {
     /// Names of the sources, in the order of their streams.
     pub fn sources(&self) -> Vec<String> {
-        let mic = self.mic_volume.map(|_| "Micro".to_string());
+        let mic = self.mic_volume.map(|_| MIC.to_string());
         ["Jeu".to_string()].into_iter().chain(mic).chain(self.apps.iter().map(|a| a.0.clone())).collect()
     }
 }

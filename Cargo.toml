@@ -1,11 +1,12 @@
 [package]
 name = "replik"
-version = "0.5.1"
+version = "0.6.0"
 edition = "2024"
 description = "Enregistreur de clips de jeu, léger et sans réseau social"
 publish = false
 
 [dependencies]
+nnnoiseless = { version = "0.5.2", default-features = false }
 serde_json = "1.0.157"
 
 [target.'cfg(windows)'.dependencies]

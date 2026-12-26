@@ -4,8 +4,11 @@
 use std::path::{Path, PathBuf};
 
 use crate::library::Sort;
+use crate::voice::Filter;
 
 pub const SECONDS: std::ops::RangeInclusive<u32> = 15..=300;
+/// Decibels under the loudest possible sound.
+pub const MIC_FLOOR: std::ops::RangeInclusive<u32> = 20..=70;
 
 /// Without Nitro, with Nitro Basic, with Nitro (1000 for some accounts).
 pub const DISCORD_SIZES: [u32; 3] = [20, 50, 500];
@@ -45,6 +48,11 @@ pub struct Settings {
     pub game_volume: u32,
     pub mic: bool,
     pub mic_volume: u32,
+    /// Removes the background noise of the microphone.
+    pub mic_clean: bool,
+    /// Mutes the microphone when nobody talks louder than minus `mic_floor` decibels.
+    pub mic_gate: bool,
+    pub mic_floor: u32,
     pub apps: Vec<App>,
     pub height: u32,
     pub megabits: u32,
@@ -74,6 +82,9 @@ impl Settings {
             game_volume: 100,
             mic: true,
             mic_volume: 100,
+            mic_clean: false,
+            mic_gate: false,
+            mic_floor: 55,
             apps: vec![App { name: DISCORD.into(), on: true, volume: 100 }],
             height: 1080,
             megabits: 10,
@@ -106,6 +117,9 @@ impl Settings {
                 "volume_jeu" => number(&mut s.game_volume, 0, 400),
                 "micro" => s.mic = value == "oui",
                 "volume_micro" => number(&mut s.mic_volume, 0, 400),
+                "micro_sans_bruit" => s.mic_clean = value == "oui",
+                "micro_coupe_sans_voix" => s.mic_gate = value == "oui",
+                "seuil_micro" => number(&mut s.mic_floor, *MIC_FLOOR.start(), *MIC_FLOOR.end()),
                 "application" => {
                     let mut parts = value.splitn(3, ' ');
                     if let (Some(on), Some(Ok(volume)), Some(name)) =
@@ -153,6 +167,7 @@ impl Settings {
         let games: String = self.games.iter().map(|g| format!("jeu = {} {}\n", yes(g.on), g.name)).collect();
         format!(
             "duree = {}\ntouche = {}\ndossier = {}\nvolume_jeu = {}\nmicro = {}\nvolume_micro = {}\n\
+             micro_sans_bruit = {}\nmicro_coupe_sans_voix = {}\nseuil_micro = {}\n\
              hauteur = {}\ndebit = {}\nimages_par_seconde = {}\ntaille_discord = {}\ncode_de_partage = {}\nson_de_confirmation = {}\n\
              volume_son_clip = {}\nson_choisi = {}\nmessage_a_l_ecran = {}\ntri = {}\n{apps}{games}",
             self.seconds,
@@ -161,6 +176,9 @@ impl Settings {
             self.game_volume,
             yes(self.mic),
             self.mic_volume,
+            yes(self.mic_clean),
+            yes(self.mic_gate),
+            self.mic_floor,
             self.height,
             self.megabits,
             self.fps,
@@ -188,6 +206,13 @@ impl Settings {
         std::fs::rename(partial, path)
     }
 
+    /// What to do to the voice when a clip is saved. The volume is already applied
+    /// by then, and must not change what counts as a voice.
+    pub fn voice(&self) -> Filter {
+        let floor = 32768.0 * 10f32.powf(self.mic_floor as f32 / -20.0) * self.mic_volume as f32 / 100.0;
+        Filter { clean: self.mic_clean, floor: self.mic_gate.then_some(floor) }
+    }
+
     /// Whether going from `self` to `other` needs a new recording.
     pub fn records_like(&self, other: &Self) -> bool {
         let kept = |s: &Self| Self {
@@ -201,6 +226,9 @@ impl Settings {
             games: Vec::new(),
             sort: Sort::Date,
             toast: false,
+            mic_clean: false,
+            mic_gate: false,
+            mic_floor: 0,
             ..s.clone()
         };
         kept(self) == kept(other)
@@ -240,6 +268,9 @@ mod tests {
             key: 0x77,
             folder: "D:\\Mes clips = été".into(),
             mic: false,
+            mic_clean: true,
+            mic_gate: true,
+            mic_floor: 40,
             chime: false,
             chime_volume: 12,
             chime_name: "Mon son = à moi.mp3".into(),
@@ -270,9 +301,16 @@ mod tests {
     #[test]
     fn only_some_changes_restart_the_recording() {
         let a = Settings::new("x".into());
-        assert!(a.records_like(&Settings { key: 1, discord: 50, chime: false, chime_volume: 3, chime_name: "b".into(), sort: Sort::Game, toast: false, folder: "z".into(), ..a.clone() }));
+        assert!(a.records_like(&Settings { key: 1, discord: 50, mic_clean: true, mic_gate: true, mic_floor: 30, chime: false, chime_volume: 3, chime_name: "b".into(), sort: Sort::Game, toast: false, folder: "z".into(), ..a.clone() }));
         assert!(!a.records_like(&Settings { seconds: 30, ..a.clone() }));
         assert!(!a.records_like(&Settings { mic: false, ..a.clone() }));
+    }
+
+    #[test]
+    fn the_volume_does_not_change_what_counts_as_a_voice() {
+        let s = Settings { mic_gate: true, mic_floor: 40, mic_volume: 200, ..Settings::new("x".into()) };
+        assert!((s.voice().floor.unwrap() - 655.36).abs() < 0.1);
+        assert!(!Settings::new("x".into()).voice().active());
     }
 
     #[test]

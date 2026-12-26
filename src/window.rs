@@ -1032,6 +1032,18 @@ impl Window {
                             volume(ui, &mut s.mic_volume, "Volume du micro");
                         }
                     });
+                    if s.mic {
+                        row(ui, "Enlever le bruit de fond", "Souffle, ventilateur, clavier…", |ui| {
+                            toggle(ui, &mut s.mic_clean, "Enlever le bruit de fond");
+                        });
+                        let help = if s.mic_gate { "Plus à droite, il garde aussi une voix douce" } else { "Il se rouvre dès que tu parles" };
+                        row(ui, "Couper le micro quand je ne parle pas", help, |ui| {
+                            toggle(ui, &mut s.mic_gate, "Couper le micro quand je ne parle pas");
+                            if s.mic_gate {
+                                slider(ui, &mut s.mic_floor, settings::MIC_FLOOR, "Sensibilité du micro", |n| format!("−{n} dB"));
+                            }
+                        });
+                    }
                     let mut removed = None;
                     for (i, app) in s.apps.iter_mut().enumerate() {
                         let discord = app.name == settings::DISCORD;

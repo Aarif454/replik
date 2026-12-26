@@ -232,7 +232,7 @@ impl Recording {
                 }
             }
         };
-        let message = Message::Save { seconds: s.seconds, until: now() - epoch, path, done: Box::new(done) };
+        let message = Message::Save { seconds: s.seconds, until: now() - epoch, voice: s.voice(), path, done: Box::new(done) };
         let packets = self.packets.clone();
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(audio::SETTLE_MS));

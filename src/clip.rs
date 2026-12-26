@@ -8,10 +8,13 @@ use std::sync::mpsc::Receiver;
 use crate::mp4::{self, Codec, ParameterSets, Sample, Track};
 use crate::ring::{Packet, Ring, Snapshot};
 use crate::timeline::mix;
+use crate::voice::{Filter, Voice};
 
 pub const VIDEO: u8 = 0;
 /// Name of the track that holds every sound.
 const MIX: &str = "Tout";
+/// Name of the source that `Filter` applies to.
+pub const MIC: &str = "Micro";
 const SECOND: i64 = 10_000_000;
 const VIDEO_TIMESCALE: u32 = 90_000;
 pub const AUDIO_RATE: u32 = 48_000;
@@ -25,7 +28,7 @@ pub struct Saved {
 pub enum Message {
     Packet { stream: u8, key: bool, time: i64, data: Vec<u8> },
     /// Saves the `seconds` before `until`.
-    Save { seconds: u32, until: i64, path: std::path::PathBuf, done: Box<dyn FnOnce(io::Result<Saved>) + Send> },
+    Save { seconds: u32, until: i64, voice: Filter, path: std::path::PathBuf, done: Box<dyn FnOnce(io::Result<Saved>) + Send> },
 }
 
 /// Compresses sound: asks for each block of samples until there are none left,
@@ -64,11 +67,11 @@ pub fn store(messages: Receiver<Message>, mut ring: Ring, format: Format) {
                     _ => {}
                 }
             }
-            Message::Save { seconds, until, path, done } => match ring.snapshot() {
+            Message::Save { seconds, until, voice, path, done } => match ring.snapshot() {
                 Ok(snapshot) => {
                     failing = false;
                     let (sets, format) = (sets.clone(), format.clone());
-                    std::thread::spawn(move || done(write(snapshot, &sets, &format, seconds, until, &path)));
+                    std::thread::spawn(move || done(write(snapshot, &sets, &format, seconds, until, voice, &path)));
                 }
                 Err(e) => done(Err(e)),
             },
@@ -109,31 +112,72 @@ fn aligned(packets: &[Packet], count: usize, start: i64, end: i64) -> Vec<Vec<Pa
     out
 }
 
-/// Compresses the sum of some sources into AAC packets.
-fn compress(snapshot: &Snapshot, sources: &[Vec<Packet>], format: &Format) -> io::Result<Vec<Vec<u8>>> {
-    const SAMPLES: usize = AUDIO_FRAME as usize * 2;
-    let mut blocks = vec![vec![0i16; SAMPLES]; sources.len()];
-    let (mut next, mut bytes, mut failed) = (0, Vec::new(), None);
+const SAMPLES: usize = AUDIO_FRAME as usize * 2;
+
+/// The blocks of one source, in order.
+struct Sound<'a> {
+    snapshot: &'a Snapshot,
+    packets: std::slice::Iter<'a, Packet>,
+    voice: Option<Voice>,
+    bytes: Vec<u8>,
+    block: Vec<i16>,
+}
+
+impl Sound<'_> {
+    fn load(&mut self) -> io::Result<bool> {
+        let Some(packet) = self.packets.next() else { return Ok(false) };
+        self.bytes.clear();
+        self.snapshot.read(packet, &mut self.bytes)?;
+        self.block.clear();
+        self.block.extend(self.bytes.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])));
+        self.block.resize(SAMPLES, 0);
+        Ok(true)
+    }
+
+    fn next(&mut self) -> io::Result<()> {
+        let Some(mut voice) = self.voice.take() else { return self.load().map(drop) };
+        // The voice is judged on what follows: it needs a few blocks in advance.
+        while !voice.ready(SAMPLES) {
+            match self.load()? {
+                true => voice.push(&self.block),
+                false => voice.finish(),
+            }
+        }
+        voice.take(&mut self.block);
+        self.voice = Some(voice);
+        Ok(())
+    }
+}
+
+/// Compresses the sum of some sources into AAC packets. `voice` gives the place
+/// of the microphone among them, when it has to be cleaned.
+fn compress(snapshot: &Snapshot, sources: &[Vec<Packet>], voice: Option<(usize, Filter)>, format: &Format) -> io::Result<Vec<Vec<u8>>> {
+    let mut sounds: Vec<_> = sources
+        .iter()
+        .enumerate()
+        .map(|(i, packets)| Sound {
+            snapshot,
+            packets: packets.iter(),
+            voice: voice.filter(|v| v.0 == i).map(|v| Voice::new(v.1)),
+            bytes: Vec::new(),
+            block: vec![0; SAMPLES],
+        })
+        .collect();
+    let (mut left, mut failed) = (sources[0].len(), None);
     let mut read = |out: &mut Vec<i16>| {
-        if next == sources[0].len() {
+        if left == 0 {
             return false;
         }
-        for (source, block) in sources.iter().zip(&mut blocks) {
-            bytes.clear();
-            if let Err(e) = snapshot.read(&source[next], &mut bytes) {
-                failed = Some(e);
-                return false;
-            }
-            block.clear();
-            block.extend(bytes.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])));
-            block.resize(SAMPLES, 0);
+        if let Err(e) = sounds.iter_mut().try_for_each(Sound::next) {
+            failed = Some(e);
+            return false;
         }
         out.resize(SAMPLES, 0);
-        match &blocks[..] {
-            [only] => out.copy_from_slice(only),
-            _ => mix(&blocks.iter().map(|b| &b[..]).collect::<Vec<_>>(), out),
+        match &sounds[..] {
+            [only] => out.copy_from_slice(&only.block),
+            _ => mix(&sounds.iter().map(|s| &s.block[..]).collect::<Vec<_>>(), out),
         }
-        next += 1;
+        left -= 1;
         true
     };
     let mut packets = Vec::new();
@@ -150,6 +194,7 @@ fn write(
     format: &Format,
     seconds: u32,
     until: i64,
+    voice: Filter,
     path: &Path,
 ) -> io::Result<Saved> {
     let empty = || io::Error::other("rien a enregistrer pour l'instant");
@@ -176,16 +221,18 @@ fn write(
         samples: video_samples(&video, format.fps),
     }];
     let sources = aligned(&snapshot.packets, format.audio.len(), start, end);
+    let mic = format.audio.iter().position(|name| name == MIC).filter(|_| voice.active());
     // Most players read the first track, so it holds everything.
-    let mut wanted: Vec<(&str, &[Vec<Packet>])> = Vec::new();
+    let mut wanted: Vec<(&str, &[Vec<Packet>], _)> = Vec::new();
     if sources.len() > 1 {
-        wanted.push((MIX, &sources));
+        wanted.push((MIX, &sources, mic.map(|i| (i, voice))));
     }
-    wanted.extend(format.audio.iter().zip(&sources).map(|(name, s)| (&name[..], std::slice::from_ref(s))));
+    let alone = |i| (mic == Some(i)).then_some((0, voice));
+    wanted.extend(format.audio.iter().zip(&sources).enumerate().map(|(i, (name, s))| (&name[..], std::slice::from_ref(s), alone(i))));
     let compressed: Vec<_> = std::thread::scope(|scope| {
         let snapshot = &snapshot;
-        let work = |s| scope.spawn(move || compress(snapshot, s, format));
-        let threads: Vec<_> = wanted.iter().filter(|(_, s)| s.first().is_some_and(|s| s.len() > 1)).map(|&(n, s)| (n, s, work(s))).collect();
+        let work = |s, voice| scope.spawn(move || compress(snapshot, s, voice, format));
+        let threads: Vec<_> = wanted.iter().filter(|w| w.1.first().is_some_and(|s| s.len() > 1)).map(|&(n, s, v)| (n, s, work(s, v))).collect();
         threads.into_iter().map(|(n, s, thread)| (n, s[0][0].time, thread.join())).collect()
     });
     let mut sounds = Vec::new();
@@ -313,9 +360,17 @@ mod tests {
         }
         let format = Format { width: 64, height: 64, fps: 60, audio: vec!["Jeu".into(), "Micro".into()], audio_bitrate: 1, encode };
         let sets = ParameterSets { sps: vec![0x67, 100, 0, 42], pps: vec![0x68] };
-        write(ring.snapshot().unwrap(), &sets, &format, 60, SECOND, &name("mp4")).unwrap();
-        let file = fs::read(name("mp4")).unwrap();
-        fs::remove_file(name("mp4")).unwrap();
+        let mut clip = |voice| {
+            write(ring.snapshot().unwrap(), &sets, &format, 60, SECOND, voice, &name("mp4")).unwrap();
+            let file = fs::read(name("mp4")).unwrap();
+            fs::remove_file(name("mp4")).unwrap();
+            file
+        };
+        // The microphone is too quiet for a voice: it goes away, in the mix as well.
+        let file = clip(Filter { clean: false, floor: Some(1000.0) });
+        let count = |byte: u8| file[file.len() - 60 * 9 - 59 * 3..].iter().filter(|b| **b == byte).count();
+        assert_eq!((count(0xEE), count(5), count(8), count(3), count(0)), (540, 59 * 2, 0, 0, 59));
+        let file = clip(Filter::default());
         let count = |byte: u8| file[file.len() - 60 * 9 - 59 * 3..].iter().filter(|b| **b == byte).count();
         // 59 blocks each: the first one never plays. Silence of the microphone: 29.
         assert_eq!((count(0xEE), count(5), count(8), count(3), count(0)), (540, 59 + 29, 30, 30, 29));

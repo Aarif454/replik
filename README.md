@@ -30,6 +30,7 @@ Replik garde en continu les dernières minutes de ta partie. Il vient de se pass
 |---|---|
 | 🎬 **Clips** | De 15 secondes à 5 minutes en arrière, jeu en plein écran ou en fenêtre |
 | 🎧 **Son** | Le jeu, ton micro et les applications choisies (Discord, musique…), chacun avec son volume |
+| 🎙️ **Micro** | Au choix : bruit de fond enlevé, micro coupé quand tu ne parles pas |
 | 📚 **Bibliothèque** | Tri par date, jeu ou taille, recherche, titres et favoris |
 | ✂️ **Découpe** | Avec aperçu, presque instantanée : l'essentiel n'est pas réencodé |
 | 🔗 **Partage** | Copie légère pour Discord, ou lien valable 5 jours, sans compte pour celui qui regarde |
@@ -61,7 +62,8 @@ La RAM et le processeur sont des écarts nets. Les FPS sont à prendre avec prud
 | Écriture d'un clip de 5 minutes | 114 Mo, un instant |
 | Fenêtre des clips ouverte | 100 à 170 Mo de plus, rendus à la fermeture |
 
-- Un clip de 5 minutes est prêt en une seconde environ : l'image n'est pas réencodée.
+- Un clip de 5 minutes est prêt en une seconde environ : l'image n'est pas réencodée. Nettoyer le micro ajoute environ 2,5 secondes.
+- Le micro n'est nettoyé qu'à l'enregistrement du clip : rien ne tourne pendant la partie.
 - Le message à l'écran n'existe que pendant ses 3 secondes, et n'apparaît pas dans les clips.
 - La recherche et le tri prennent moins de 2 ms avec 2000 clips.
 - Mesuré sur carte AMD. Replik marche aussi sur NVIDIA, essayé par deux joueurs.
@@ -85,6 +87,7 @@ L'image est capturée et compressée par la carte graphique, sans passer par la 
 - `video.rs` : capture de la fenêtre du jeu par Windows (Windows Graphics Capture). Rien n'est injecté dans le jeu.
 - `encoder.rs` : compression H.264 par la carte graphique (AMD, NVIDIA ou Intel), sans repasser par la RAM.
 - `audio.rs`, `timeline.rs` et `programs.rs` : le jeu, le micro et les applications choisies (Discord…), chacun sur sa piste, plus une piste qui mélange tout. Le son reste brut sur le disque et n'est compressé qu'au moment du clip : le compresseur de Windows prend 11 Mo par piste.
+- `voice.rs` : le nettoyage du micro, quand un clip s'écrit. Le bruit est reconnu par RNNoise ([nnnoiseless](https://github.com/jneem/nnnoiseless), licence BSD), et le micro s'ouvre un peu avant la voix pour ne pas couper les mots.
 - `ring.rs` : les dernières minutes vont dans un fichier de taille fixe sur le disque.
 - `clip.rs` et `mp4.rs` : écriture du clip, sans ré-encodage.
 - `app.rs` et `tray.rs` : l'enregistreur, qui reste ouvert, et son icône.

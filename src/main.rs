@@ -16,6 +16,7 @@ mod settings;
 mod share;
 mod timeline;
 mod toast;
+mod voice;
 
 #[cfg(windows)]
 mod app;
