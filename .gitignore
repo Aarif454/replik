@@ -5,3 +5,9 @@ target/
 .DS_Store
 node_modules/
 .wrangler/
+# Jamais dans le dépôt : clés, codes et réglages privés.
+*.pem
+*.key
+code-admin
+.env*
+.dev.vars*
