@@ -262,9 +262,12 @@ impl Track {
 /// Length of a clip made by Replik, from its first bytes, in milliseconds.
 pub fn duration_ms(head: &[u8]) -> Option<u64> {
     let at = head.windows(4).position(|w| w == b"mvhd")? + 4;
-    // Version and flags, two dates, then the timescale.
-    let field = head.get(at + 24..at + 32)?;
-    (head[at] == 1).then(|| u64::from_be_bytes(field.try_into().unwrap()))
+    let number = |from: usize| Some(u32::from_be_bytes(head.get(at + from..at + from + 4)?.try_into().ok()?) as u64);
+    // Version and flags, two dates, then the timescale, always the same in ours.
+    match head.get(at)? {
+        1 => Some(number(24)? << 32 | number(28)?),
+        _ => (number(16)? * 1000).checked_div(number(12)?),
+    }
 }
 
 /// Interleaves the tracks in half-second chunks, in playback order.

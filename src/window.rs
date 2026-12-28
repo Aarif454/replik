@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
@@ -17,7 +17,9 @@ use crate::cloud::{self, Account, Friend};
 use crate::cut::Progress;
 use crate::editor::{Editor, Outcome};
 use crate::library::{self, Favorites, Filter, Item, Search, Sort};
+use crate::audio::Mic;
 use crate::links::{self, Link, Order};
+use crate::medal::{self, Shelf};
 use crate::mic::Live;
 use crate::news::{self, Note};
 use crate::settings::{self, App, DISCORD_SIZES, GameChoice, QUALITIES, Settings};
@@ -183,15 +185,16 @@ struct Sharing {
 }
 
 impl Sharing {
-    fn start(ctx: &Context, clip: PathBuf, way: Way, s: &Settings) -> Self {
+    /// `name`: the file that the clip is named after.
+    fn start(ctx: &Context, clip: PathBuf, name: PathBuf, way: Way, s: &Settings) -> Self {
         let progress = Arc::new(Progress::default());
         let (send, done) = channel();
         let (from, shared, ctx, code) = (clip.clone(), progress.clone(), ctx.clone(), s.code.clone());
         let limit = s.discord as u64 * 1_000_000;
         std::thread::spawn(move || {
             let result = match way {
-                Way::Discord => light_copy(&from, limit, &shared).map(Shared::File),
-                Way::Link => cloud::send(&from, &code, &shared).map(Shared::Link),
+                Way::Discord => light_copy(&from, &name, limit, &shared).map(Shared::File),
+                Way::Link => cloud::send(&from, &name, &code, &shared).map(Shared::Link),
             };
             let _ = send.send(result);
             ctx.request_repaint();
@@ -200,13 +203,46 @@ impl Sharing {
     }
 }
 
-fn light_copy(from: &Path, limit: u64, progress: &Arc<Progress>) -> std::io::Result<PathBuf> {
+fn light_copy(from: &Path, name: &Path, limit: u64, progress: &Arc<Progress>) -> std::io::Result<PathBuf> {
     let folder = system::data_folder().join("discord");
     // The last copy has been pasted by now.
     let _ = std::fs::remove_dir_all(&folder);
     std::fs::create_dir_all(&folder)?;
-    let to = folder.join(from.file_name().unwrap_or_default());
+    let to = folder.join(name.file_name().unwrap_or_default());
     share::lighten(from, &to, limit, recode::recode, recode::resound, progress).map(|_| to)
+}
+
+/// The videos found in the folder of Medal.
+struct Found {
+    folder: PathBuf,
+    count: usize,
+    /// Those that are not in the folder of Replik yet, and their size.
+    left: usize,
+    bytes: u64,
+}
+
+impl Found {
+    fn look(shown: PathBuf) -> Option<Self> {
+        let folder = if shown.as_os_str().is_empty() { medal::find()? } else { shown };
+        let shelf = Shelf::new(folder);
+        let videos = medal::videos(&shelf.folder);
+        let left: Vec<_> = videos.iter().filter(|v| !shelf.copied(&v.0.path())).collect();
+        let bytes = left.iter().filter_map(|v| v.0.metadata().ok()).map(|m| m.len()).sum();
+        Some(Self { count: videos.len(), left: left.len(), bytes, folder: shelf.folder })
+    }
+}
+
+/// On the same disk, the copies take no room.
+fn same_disk(a: &Path, b: &Path) -> bool {
+    let disk = |p: &Path| p.components().next().map(|c| c.as_os_str().to_ascii_lowercase());
+    disk(a) == disk(b)
+}
+
+/// The clips of Medal on their way to the folder of Replik.
+struct Copying {
+    done: usize,
+    total: usize,
+    stop: Arc<AtomicBool>,
 }
 
 /// The clip of a friend on its way.
@@ -236,6 +272,13 @@ enum News {
     Clips(Vec<Item>),
     Picture(PathBuf, Option<ColorImage>),
     Folder(PathBuf),
+    Medal(Option<Found>),
+    /// Already loved in Medal.
+    Stars(Vec<PathBuf>),
+    /// A clip of Medal, and its copy.
+    Copied(PathBuf, PathBuf),
+    /// The copy is over, and how it went.
+    CopyEnded(String),
     /// The user chose another sound: its name, or what went wrong.
     Chime(Result<String, String>),
     /// Whether the code was just given, and what the service says about it.
@@ -257,6 +300,8 @@ struct Window {
     tab: Tab,
     /// Listens to the microphone, only for the settings.
     live: Option<Live>,
+    /// The microphone it was asked for.
+    live_mic: String,
     /// What the gauge shows, in decibels above -100.
     level: f32,
     trial: Option<Trial>,
@@ -274,6 +319,11 @@ struct Window {
     reverse: bool,
     search: String,
     favorites: Favorites,
+    /// The clips of Medal, once looked for.
+    medal: Option<Option<Found>>,
+    copying: Option<Copying>,
+    /// The microphone that Windows prefers, and all of them.
+    mics: (Option<Mic>, Vec<Mic>),
     /// Shows nothing else than them.
     only_favorites: bool,
     /// The clip being given a title, and what is typed.
@@ -315,8 +365,8 @@ struct Window {
 
 /// What the window asks to the thread that lists the clips.
 enum Look {
-    /// Into this folder from now on, or again.
-    Folder(PathBuf),
+    /// Into this folder from now on, or again, and into the one of Medal.
+    Folder(PathBuf, PathBuf),
     /// At the picture of this clip.
     Picture(PathBuf),
 }
@@ -351,15 +401,20 @@ impl Pictures {
 }
 
 /// Lists the clips and reads their pictures away from the window.
-fn librarian(ctx: Context, tell: Sender<News>, asked: Receiver<Look>, mut folder: PathBuf) {
+fn librarian(ctx: Context, tell: Sender<News>, asked: Receiver<Look>, mut folder: PathBuf, medal: PathBuf) {
     unsafe {
         use windows::Win32::System::Com::*;
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
+    let shelf = |folder: PathBuf| (!folder.as_os_str().is_empty()).then(|| Shelf::new(folder));
+    let mut medal = shelf(medal);
     let mut known: Option<Vec<Item>> = None;
     let mut pictures = Vec::new();
     loop {
-        let clips = library::scan(&folder, known.as_deref().unwrap_or_default(), system::local_time);
+        if let Some(medal) = &mut medal {
+            medal.refresh();
+        }
+        let clips = library::scan(&folder, medal.as_ref(), known.as_deref().unwrap_or_default(), system::local_time);
         if known.as_ref() != Some(&clips) {
             if tell.send(News::Clips(clips.clone())).is_err() {
                 return;
@@ -376,8 +431,11 @@ fn librarian(ctx: Context, tell: Sender<News>, asked: Receiver<Look>, mut folder
                     pictures.push(path);
                     continue;
                 }
-                Ok(Look::Folder(new)) => {
+                Ok(Look::Folder(new, other)) => {
                     folder = new;
+                    if medal.as_ref().map_or(Path::new(""), |m| &m.folder) != other {
+                        medal = shelf(other);
+                    }
                     break;
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
@@ -402,13 +460,14 @@ impl Window {
         let settings = system::load_settings();
         let (tell, news) = channel();
         let (look, folders) = channel();
-        let (context, sender, folder) = (ctx.clone(), tell.clone(), settings.folder.clone());
-        std::thread::spawn(move || librarian(context, sender, folders, folder));
+        let (context, sender, folder, medal) = (ctx.clone(), tell.clone(), settings.folder.clone(), settings.medal.clone());
+        std::thread::spawn(move || librarian(context, sender, folders, folder, medal));
         let logo = ColorImage::from_rgba_unmultiplied([64, 64], &crate::logo::draw(64, true, false));
         let tab = if picture.as_ref().is_some_and(|p| p.contains("reglages")) { Tab::Settings } else { Tab::Clips };
         Self {
             tab,
             live: None,
+            live_mic: settings.mic_device.clone(),
             level: 0.0,
             trial: None,
             notes: install::unread(),
@@ -422,6 +481,9 @@ impl Window {
             reverse: false,
             search: String::new(),
             favorites: Favorites::load(&settings.folder),
+            medal: None,
+            copying: None,
+            mics: Default::default(),
             only_favorites: false,
             naming: None,
             news,
@@ -467,12 +529,12 @@ impl Window {
                     }
                     let _ = self.favorites.settle();
                     if let Filter::Game(name) = &self.filter
-                        && !library::games(&clips).iter().any(|(n, _)| n.to_lowercase() == name.to_lowercase())
+                        && !library::games(&clips).iter().any(|(n, _)| library::same(n, name))
                     {
                         self.filter = Filter::All;
                     }
                     if self.picture.as_ref().is_some_and(|p| p.contains("couper")) && self.editor.is_none() {
-                        self.editor = clips.first().and_then(|c| Editor::open(ctx, c.clone()).ok());
+                        self.editor = clips.first().and_then(|c| Editor::open(ctx, c.clone(), library::own_path(c, &self.settings.folder)).ok());
                     }
                     self.clips = Some(clips);
                 }
@@ -482,6 +544,25 @@ impl Window {
                     }
                 }
                 News::Folder(folder) => self.settings.folder = folder,
+                News::Medal(found) => self.medal = Some(found),
+                News::Stars(clips) => {
+                    for clip in clips {
+                        let _ = self.favorites.set(&clip, true);
+                    }
+                }
+                News::Copied(from, to) => {
+                    if let Some(copying) = &mut self.copying {
+                        copying.done += 1;
+                    }
+                    self.links.iter_mut().filter(|l| l.clip == from).for_each(|l| l.clip = to.clone());
+                    let _ = self.favorites.renamed(&from, &to).and(cloud::renamed(&from, &to));
+                }
+                News::CopyEnded(words) => {
+                    self.copying = None;
+                    self.notice = Some((words, Instant::now()));
+                    self.look_again();
+                    self.look_for_medal(ctx);
+                }
                 News::Chime(Ok(name)) => {
                     self.settings.chime_name = name;
                     chime::play(true, self.settings.chime_volume);
@@ -522,6 +603,7 @@ impl Window {
             if self.tab == Tab::Settings {
                 self.heard = crate::programs::heard();
                 self.open = crate::game::open_programs();
+                self.mics = crate::audio::microphones().unwrap_or_default();
             }
             self.follow_update(ctx);
             // The recorder, once updated, may leave them after this window opened.
@@ -549,7 +631,7 @@ impl Window {
     fn follow_update(&mut self, ctx: &Context) {
         let now = written(&self.exe.0);
         let typing = self.naming.is_some() || !self.typed_code.is_empty() || !self.typed_name.is_empty();
-        let busy = typing || self.sharing.is_some() || self.fetching.is_some() || self.editor.is_some() || self.asked;
+        let busy = typing || self.copying.is_some() || self.sharing.is_some() || self.fetching.is_some() || self.editor.is_some() || self.asked;
         if now.is_none() || now == self.exe.1 || busy || self.settings != self.saved {
             return;
         }
@@ -642,7 +724,72 @@ impl Window {
             Ok(_) => "Clip reçu, il est rangé avec les tiens".to_string(),
         };
         self.notice = Some((text, Instant::now()));
-        let _ = self.look.send(Look::Folder(self.settings.folder.clone()));
+        self.look_again();
+    }
+
+    /// Lists the clips right now.
+    fn look_again(&self) {
+        let _ = self.look.send(Look::Folder(self.settings.folder.clone(), self.settings.medal.clone()));
+    }
+
+    fn look_for_medal(&self, ctx: &Context) {
+        let (tell, ctx, shown) = (self.tell.clone(), ctx.clone(), self.settings.medal.clone());
+        std::thread::spawn(move || {
+            let _ = tell.send(News::Medal(Found::look(shown)));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Shows the clips of Medal among the others, with their stars.
+    fn show_medal(&mut self, ctx: &Context, folder: PathBuf) {
+        self.settings.medal = folder.clone();
+        let (tell, ctx) = (self.tell.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let shelf = Shelf::new(folder);
+            let clips = medal::videos(&shelf.folder).into_iter().map(|v| v.0.path());
+            let _ = tell.send(News::Stars(clips.filter(|c| !shelf.copied(c) && shelf.about(c).favorite).collect()));
+            ctx.request_repaint();
+        });
+        self.notice = Some(("Tes clips Medal sont maintenant avec les autres".into(), Instant::now()));
+    }
+
+    /// Puts all the clips of Medal in the folder of Replik.
+    fn copy_medal(&mut self, ctx: &Context, bytes: u64) {
+        const SPARE: u64 = 5_000_000_000;
+        let folder = self.settings.folder.clone();
+        let clips: Vec<Item> = self.clips.iter().flatten().filter(|c| c.medal).cloned().collect();
+        let room = system::free_space(&folder).unwrap_or(u64::MAX);
+        if !same_disk(&folder, &self.settings.medal) && room < bytes + SPARE {
+            let words = format!("Pas assez de place : il faut {}, il reste {}", library::size(bytes + SPARE), library::size(room));
+            self.notice = Some((words, Instant::now()));
+            return;
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        self.copying = Some(Copying { done: 0, total: clips.len(), stop: stop.clone() });
+        let (tell, ctx) = (self.tell.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let (mut done, mut problem) = (0, None);
+            for clip in &clips {
+                if stop.load(Relaxed) {
+                    break;
+                }
+                match medal::copy(&clip.path, &library::own_path(clip, &folder)) {
+                    Ok(to) => {
+                        done += 1;
+                        let _ = tell.send(News::Copied(clip.path.clone(), to));
+                    }
+                    Err(e) => problem = Some(e),
+                }
+                ctx.request_repaint();
+            }
+            let words = match problem {
+                Some(e) => format!("{done} clips copiés sur {}. Un problème : {e}", clips.len()),
+                None if done < clips.len() => format!("Copie arrêtée : {done} clips copiés sur {}", clips.len()),
+                None => format!("{done} clips Medal copiés dans Replik"),
+            };
+            let _ = tell.send(News::CopyEnded(words));
+            ctx.request_repaint();
+        });
     }
 
     fn obey(&mut self, ctx: &Context, order: Order) {
@@ -702,7 +849,9 @@ impl Window {
             self.naming = None;
             self.favorites = Favorites::load(&self.settings.folder);
             self.filter = Filter::All;
-            let _ = self.look.send(Look::Folder(self.settings.folder.clone()));
+            self.look_again();
+        } else if self.settings.medal != self.saved.medal {
+            self.look_again();
         }
         if let Err(e) = self.settings.save(&system::settings_path()) {
             self.notice = Some((format!("Réglages non enregistrés : {e}"), Instant::now()));
@@ -717,6 +866,14 @@ impl Window {
     /// Gives a title to a clip, or takes it back when it is empty.
     fn rename(&mut self, clip: &Path, title: &str) {
         let Some(item) = self.clips.iter_mut().flatten().find(|c| c.path == clip) else { return };
+        if item.medal {
+            // The file keeps its name, or Medal would lose it.
+            match medal::set_title(clip, title) {
+                Ok(()) => item.renamed(clip.into(), title.trim()),
+                Err(e) => self.notice = Some((format!("Titre non enregistré : {e}"), Instant::now())),
+            }
+            return;
+        }
         let to = library::titled(item, title);
         if to == clip {
             return;
@@ -758,11 +915,17 @@ impl Window {
         if ended {
             self.next_step();
         }
+        // Another microphone was just chosen.
+        if self.live_mic != self.settings.mic_device {
+            (self.live, self.trial) = (None, None);
+            self.live_mic.clone_from(&self.settings.mic_device);
+        }
         if !gauge && !matches!(self.trial, Some(Trial::Talking(_))) {
             self.live = None;
             self.level = 0.0;
         } else if self.live.is_none() {
-            self.live = Some(Live::start());
+            self.live = Some(Live::start(&self.settings.mic_device));
+            self.live_mic.clone_from(&self.settings.mic_device);
         }
         if let Some(live) = &self.live {
             // Goes up at once and comes down slowly, to be read.
@@ -781,7 +944,7 @@ impl Window {
     fn next_step(&mut self) {
         self.trial = match self.trial.take() {
             None => {
-                let live = self.live.get_or_insert_with(Live::start);
+                let live = self.live.get_or_insert_with(|| Live::start(&self.settings.mic_device));
                 live.record();
                 Some(Trial::Talking(Instant::now()))
             }
@@ -1010,7 +1173,7 @@ impl Window {
         match answer {
             Some((Answer::Cut, path)) => {
                 let clip = self.clips.iter().flatten().find(|c| c.path == path).cloned();
-                match clip.map(|c| Editor::open(ui.ctx(), c)) {
+                match clip.map(|c| (library::own_path(&c, &self.settings.folder), c)).map(|(own, c)| Editor::open(ui.ctx(), c, own)) {
                     Some(Ok(editor)) => self.editor = Some(editor),
                     Some(Err(e)) => self.notice = Some((e, Instant::now())),
                     None => {}
@@ -1029,7 +1192,9 @@ impl Window {
                 if self.sharing.is_some() {
                     self.notice = Some(("Un autre clip est déjà en préparation".into(), Instant::now()));
                 } else {
-                    self.sharing = Some(Sharing::start(ui.ctx(), path, way, &self.settings));
+                    let clip = self.clips.iter().flatten().find(|c| c.path == path);
+                    let name = clip.map_or(path.clone(), |c| library::own_path(c, &self.settings.folder));
+                    self.sharing = Some(Sharing::start(ui.ctx(), path, name, way, &self.settings));
                 }
             }
             Some((Answer::StopSharing, _)) => {
@@ -1075,6 +1240,12 @@ impl Window {
             self.asked = true;
             self.ask_account(ui.ctx(), false);
         }
+        if self.medal.is_none() {
+            // Until the answer comes.
+            self.medal = Some(None);
+            self.look_for_medal(ui.ctx());
+        }
+        let mut medal_wish = None;
         ScrollArea::vertical().auto_shrink(false).content_margin(Margin::symmetric(24, 20)).show(ui, |ui| {
             let width = ui.available_width().min(700.0);
             ui.vertical_centered(|ui| ui.allocate_ui_with_layout(vec2(width, 0.0), Layout::top_down(Align::Min), |ui| {
@@ -1116,6 +1287,9 @@ impl Window {
                         }
                     });
                 });
+                if let Some(Some(found)) = &self.medal {
+                    section(ui, "Clips Medal", |ui| medal_wish = medal_rows(ui, found, s, &self.copying));
+                }
                 section(ui, "Jeux", |ui| {
                     let mut removed = None;
                     for (i, game) in s.games.iter().enumerate() {
@@ -1165,6 +1339,7 @@ impl Window {
                         }
                     });
                     if s.mic {
+                        mic_row(ui, s, &self.mics);
                         row(ui, "Enlever le bruit de fond", "Souffle, ventilateur, clavier…", |ui| {
                             toggle(ui, &mut s.mic_clean, "Enlever le bruit de fond");
                         });
@@ -1302,6 +1477,9 @@ impl Window {
                 if step {
                     self.next_step();
                 }
+                if let Some(wish) = medal_wish.take() {
+                    self.obey_medal(&ui.ctx().clone(), wish);
+                }
                 if read {
                     self.notes = Some(news::NOTES);
                 }
@@ -1347,6 +1525,16 @@ impl Window {
                 }
             }));
         });
+    }
+
+    fn obey_medal(&mut self, ctx: &Context, wish: MedalWish) {
+        match (wish, self.medal.iter().flatten().next().map(|f| (f.folder.clone(), f.bytes))) {
+            (MedalWish::Show, Some((folder, _))) => self.show_medal(ctx, folder),
+            (MedalWish::Copy, Some((_, bytes))) => self.copy_medal(ctx, bytes),
+            (MedalWish::Hide, _) => self.settings.medal = PathBuf::new(),
+            (MedalWish::Stop, _) => self.copying.iter().for_each(|c| c.stop.store(true, Relaxed)),
+            _ => {}
+        }
     }
 
     fn photograph(&mut self, ctx: &Context) {
@@ -1491,7 +1679,7 @@ fn show_clip(
     if let Some(seconds) = clip.seconds {
         badge(format!("{}:{:02}", seconds / 60, seconds % 60), Align2::RIGHT_BOTTOM);
     }
-    let about = [(clip.received, "Reçu"), (clip.cut, "Coupé"), (state.link.is_some(), "En ligne")];
+    let about = [(clip.received, "Reçu"), (clip.cut, "Coupé"), (state.link.is_some(), "En ligne"), (clip.medal, "Medal")];
     let about: Vec<_> = about.iter().filter(|a| a.0).map(|a| a.1).collect();
     if !about.is_empty() {
         badge(about.join(" · "), Align2::LEFT_BOTTOM);
@@ -1500,7 +1688,12 @@ fn show_clip(
     if state.doomed {
         painter.rect_filled(image, 9.0, Color32::from_black_alpha(215));
         let question = image.center() - vec2(0.0, 24.0);
-        painter.text(question, Align2::CENTER_CENTER, if state.favorite { "Supprimer ce favori définitivement ?" } else { "Supprimer définitivement ?" }, semibold(14.5), TEXT);
+        let words = match (clip.medal, state.favorite) {
+            (true, _) => "Le supprimer aussi de Medal ?",
+            (_, true) => "Supprimer ce favori définitivement ?",
+            _ => "Supprimer définitivement ?",
+        };
+        painter.text(question, Align2::CENTER_CENTER, words, semibold(14.5), TEXT);
         let place = |x: f32| Rect::from_center_size(image.center() + vec2(x, 20.0), vec2(100.0, 34.0));
         if ui.place(place(-55.0), Button::new("Annuler")).clicked() {
             wanted = Some(Answer::Keep);
@@ -1842,6 +2035,81 @@ fn slider(ui: &mut Ui, value: &mut u32, range: std::ops::RangeInclusive<u32>, na
     ui.spacing_mut().interact_size.y = 18.0;
     let answer = ui.add(Slider::new(value, range).show_value(false));
     answer.widget_info(|| WidgetInfo::slider(true, *value as f64, name));
+}
+
+enum MedalWish {
+    Show,
+    Hide,
+    Copy,
+    Stop,
+}
+
+fn medal_rows(ui: &mut Ui, found: &Found, s: &Settings, copying: &Option<Copying>) -> Option<MedalWish> {
+    let mut wish = None;
+    let folder = found.folder.display();
+    if s.medal.as_os_str().is_empty() {
+        row(ui, &format!("{} clips trouvés", found.count), &format!("Dans {folder}"), |ui| {
+            if primary(ui, "Importer").on_hover_text("Les montre avec les autres, sans les déplacer").clicked() {
+                wish = Some(MedalWish::Show);
+            }
+        });
+        return wish;
+    }
+    row(ui, "Avec tes autres clips", &format!("Ils restent dans {folder}"), |ui| {
+        if copying.is_none() && ui.button("Ne plus montrer").clicked() {
+            wish = Some(MedalWish::Hide);
+        }
+    });
+    if let Some(copying) = copying {
+        row(ui, "Copie en cours", &format!("{} sur {}", copying.done, copying.total), |ui| {
+            if ui.button("Arrêter").clicked() {
+                wish = Some(MedalWish::Stop);
+            }
+        });
+    } else if found.left > 0 {
+        let room = if same_disk(&s.folder, &found.folder) { "sans prendre de place".into() } else { format!("{} de plus", library::size(found.bytes)) };
+        let help = format!("{} clips, {room}", found.left);
+        row(ui, "Les copier dans Replik", &help, |ui| {
+            if ui.button("Copier").on_hover_text("Medal garde les siens").clicked() {
+                wish = Some(MedalWish::Copy);
+            }
+        });
+    } else {
+        row(ui, "Tous copiés dans Replik", "Ils resteront même si Medal supprime les siens", |_| {});
+    }
+    wish
+}
+
+/// "Microphone (Casque)" is only "Casque" to people.
+fn short(name: &str) -> &str {
+    let inside = name.split_once(" (").filter(|(kind, _)| kind.to_lowercase().starts_with("micro"));
+    inside.and_then(|(_, rest)| rest.strip_suffix(')')).unwrap_or(name)
+}
+
+/// Which microphone goes into the clips.
+fn mic_row(ui: &mut Ui, s: &mut Settings, (first, all): &(Option<Mic>, Vec<Mic>)) {
+    let there = all.iter().find(|m| m.id == s.mic_device);
+    let first = first.as_ref().map_or("aucun", |m| short(&m.name));
+    let help = match (s.mic_device.is_empty(), there) {
+        (true, _) => format!("Celui de Windows : {first}"),
+        (_, Some(mic)) => short(&mic.name).to_string(),
+        _ => format!("{} est débranché, celui de Windows le remplace", short(&s.mic_name)),
+    };
+    row(ui, "Micro utilisé", &help, |ui| {
+        ui.menu_button("Changer", |ui| {
+            ui.set_min_width(260.0);
+            if ui.button(format!("Celui de Windows ({first})")).clicked() {
+                (s.mic_device, s.mic_name) = Default::default();
+                ui.close();
+            }
+            for mic in all {
+                if ui.button(short(&mic.name)).clicked() {
+                    (s.mic_device, s.mic_name) = (mic.id.clone(), mic.name.clone());
+                    ui.close();
+                }
+            }
+        });
+    });
 }
 
 /// How loud the voice is, from -100 to 0 decibels, and the level that opens the

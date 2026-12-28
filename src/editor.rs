@@ -1,5 +1,6 @@
 //! The screen where a clip is cut: a preview, and a strip with two handles.
 
+use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, channel};
 use std::time::Duration;
 
@@ -30,6 +31,8 @@ pub enum Outcome {
 
 pub struct Editor {
     clip: Item,
+    /// What the names of the copies come from.
+    own: PathBuf,
     seconds: f64,
     start: f64,
     end: f64,
@@ -58,7 +61,8 @@ fn clock(seconds: f64) -> String {
 }
 
 impl Editor {
-    pub fn open(ctx: &Context, clip: Item) -> Result<Self, String> {
+    /// `own`: see `library::own_path`.
+    pub fn open(ctx: &Context, clip: Item, own: PathBuf) -> Result<Self, String> {
         let seconds = crate::cut::length(&clip.path).map_err(|e| format!("Impossible de couper ce clip : {e}"))?;
         let player = Player::open(&clip.path).map_err(|e| format!("Lecture impossible : {e}"))?;
         let (send, strip_news) = channel();
@@ -75,6 +79,7 @@ impl Editor {
         });
         Ok(Self {
             clip,
+            own,
             seconds,
             start: 0.0,
             end: seconds,
@@ -135,7 +140,7 @@ impl Editor {
     fn save(&mut self, ctx: &Context, replace: bool) {
         self.replaced = replace;
         let from = self.clip.path.clone();
-        let to = if replace { from.clone() } else { library::cut_name(&from) };
+        let to = if replace { from.clone() } else { library::cut_name(&self.own) };
         if replace {
             // Windows would refuse to replace a file that is being played.
             self.player = None;
@@ -145,6 +150,8 @@ impl Editor {
         let (send, saving) = channel();
         let (start, end, context) = (self.start, self.end, ctx.clone());
         std::thread::spawn(move || {
+            // The first copy of a game of Medal.
+            let _ = to.parent().map(std::fs::create_dir_all);
             let result = match crate::cut::cut(&from, &to, start, end, crate::recode::recode) {
                 Ok(false) => Ok("Clip coupé, mais il commence jusqu'à 2 secondes trop tôt".to_string()),
                 Ok(true) if replace => Ok("Clip coupé, l'original est remplacé".to_string()),
@@ -335,6 +342,10 @@ impl Editor {
                 ui.add_enabled_ui(changed, |ui| {
                     if primary(ui, "Enregistrer une copie").clicked() {
                         self.save(&ctx, false);
+                    }
+                    // The files of Medal stay as they are.
+                    if self.clip.medal {
+                        return;
                     }
                     let (text, fill) = if self.sure { ("Effacer l'original ?", DANGER) } else { ("Remplacer l'original", RAISED) };
                     if ui.add(Button::new(text).fill(fill)).clicked() {

@@ -5,6 +5,14 @@ pub type Note = (&'static str, &'static [&'static str]);
 /// The latest first.
 pub const NOTES: &[Note] = &[
     (
+        "0.8.0",
+        &[
+            "Tes clips Medal peuvent rejoindre Replik, avec leur jeu, leur date et leur titre : Réglages, partie Clips Medal.",
+            "Le message et le son arrivent dès que tu appuies, sans attendre que le clip soit écrit.",
+            "Tu peux choisir ton micro dans Réglages, partie Son. S'il est débranché puis rebranché, Replik le retrouve.",
+        ],
+    ),
+    (
         "0.7.0",
         &[
             "Teste ton micro dans les réglages : parle, puis réécoute ce que tes clips garderont.",
@@ -49,6 +57,7 @@ mod tests {
         assert_eq!(since(NOTES[0].0).len(), 0);
         assert_eq!(since("0.5.1").len(), NOTES.len());
         assert_eq!(since("0.6.0").last().unwrap().0, "0.7.0");
+        assert_eq!(since("0.7.0").len(), NOTES.len() - 2);
         assert_eq!(since("abîmé").len(), 1);
     }
 }

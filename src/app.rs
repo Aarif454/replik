@@ -145,6 +145,7 @@ impl Recording {
         let sound_config = audio::Config {
             game_volume: s.game_volume as f32 / 100.0,
             mic_volume: s.mic.then_some(s.mic_volume as f32 / 100.0),
+            mic: s.mic_device.clone(),
             apps: s
                 .apps
                 .iter()
@@ -208,21 +209,22 @@ impl Recording {
         let asked = Instant::now();
         let path = clip_path(&s.folder, &self.game.title);
         let shown = path.display().to_string();
-        let sound = s.chime.then(|| (!s.chime_name.is_empty(), s.chime_volume));
         let writing = self.busy.clone();
         let message = s.toast.then_some(self.game.window.0 as isize);
+        // Told at once: this moment is what the clip ends with, whatever the time
+        // it takes to write it. The rare failures are told when they happen.
+        if s.chime {
+            chime::play(!s.chime_name.is_empty(), s.chime_volume);
+        }
+        if let Some(near) = message {
+            toast::show("Clip enregistré", true, near);
+        }
         let done = move |result: std::io::Result<clip::Saved>| {
             let _writing = writing;
             match result {
                 Ok(s) => {
                     let took = asked.elapsed().as_millis();
                     log!("clip : {shown} | {:.1} s | {:.1} Mo | pret en {took} ms", s.seconds, s.bytes as f64 / 1e6);
-                    if let Some((chosen, volume)) = sound {
-                        chime::play(chosen, volume);
-                    }
-                    if let Some(near) = message {
-                        toast::show("Clip enregistré", true, near);
-                    }
                 }
                 Err(e) => {
                     log!("clip impossible : {e}");

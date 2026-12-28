@@ -9,6 +9,7 @@ mod games;
 mod library;
 mod links;
 mod logo;
+mod medal;
 mod mp4;
 mod news;
 mod programs;

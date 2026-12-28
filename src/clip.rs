@@ -3,7 +3,8 @@
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
 use std::path::Path;
-use std::sync::mpsc::Receiver;
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 
 use crate::mp4::{self, Codec, ParameterSets, Sample, Track};
 use crate::ring::{Packet, Ring, Snapshot};
@@ -114,18 +115,35 @@ fn aligned(packets: &[Packet], count: usize, start: i64, end: i64) -> Vec<Vec<Pa
 
 const SAMPLES: usize = AUDIO_FRAME as usize * 2;
 
+/// Cleaned blocks waiting for a track. Few of them: cleaning is quicker than
+/// compressing, and would fill the memory.
+const WAITING: usize = 64;
+
+type Block = Arc<Vec<i16>>;
+
 /// The blocks of one source, in order.
 struct Sound<'a> {
     snapshot: &'a Snapshot,
     packets: std::slice::Iter<'a, Packet>,
-    voice: Option<Voice>,
+    /// Where the blocks come from once cleaned, instead of the disk.
+    cleaned: Option<Receiver<Block>>,
     bytes: Vec<u8>,
     block: Vec<i16>,
 }
 
-impl Sound<'_> {
+impl<'a> Sound<'a> {
+    fn new(snapshot: &'a Snapshot, packets: &'a [Packet], cleaned: Option<Receiver<Block>>) -> Self {
+        Self { snapshot, packets: packets.iter(), cleaned, bytes: Vec::new(), block: vec![0; SAMPLES] }
+    }
+
+    /// False at the end.
     fn load(&mut self) -> io::Result<bool> {
         let Some(packet) = self.packets.next() else { return Ok(false) };
+        if let Some(cleaned) = &self.cleaned {
+            let block = cleaned.recv().map_err(|_| io::Error::other("micro non nettoye"))?;
+            self.block.copy_from_slice(&block);
+            return Ok(true);
+        }
         self.bytes.clear();
         self.snapshot.read(packet, &mut self.bytes)?;
         self.block.clear();
@@ -133,42 +151,49 @@ impl Sound<'_> {
         self.block.resize(SAMPLES, 0);
         Ok(true)
     }
+}
 
-    fn next(&mut self) -> io::Result<()> {
-        let Some(mut voice) = self.voice.take() else { return self.load().map(drop) };
+/// Cleans the microphone once, for every track that holds it.
+fn clean(mut sound: Sound, filter: Filter, mut tracks: Vec<SyncSender<Block>>) -> io::Result<()> {
+    #[cfg(windows)]
+    crate::audio::stay_behind();
+    let mut voice = Voice::new(filter);
+    for _ in 0..sound.packets.len() {
         // The voice is judged on what follows: it needs a few blocks in advance.
         while !voice.ready(SAMPLES) {
-            match self.load()? {
-                true => voice.push(&self.block),
+            match sound.load()? {
+                true => voice.push(&sound.block),
                 false => voice.finish(),
             }
         }
-        voice.take(&mut self.block);
-        self.voice = Some(voice);
-        Ok(())
+        let mut block = vec![0; SAMPLES];
+        voice.take(&mut block);
+        let block = Arc::new(block);
+        // A track that failed does not stop the others.
+        tracks.retain(|t| t.send(block.clone()).is_ok());
     }
+    Ok(())
 }
 
-/// Compresses the sum of some sources into AAC packets. `voice` gives the place
-/// of the microphone among them, when it has to be cleaned.
-fn compress(snapshot: &Snapshot, sources: &[Vec<Packet>], voice: Option<(usize, Filter)>, format: &Format) -> io::Result<Vec<Vec<u8>>> {
+/// Compresses the sum of some sources into AAC packets. `cleaned` gives the place
+/// of the microphone among them, and its blocks, when it has to be cleaned.
+fn compress(
+    snapshot: &Snapshot,
+    sources: &[Vec<Packet>],
+    mut cleaned: Option<(usize, Receiver<Block>)>,
+    format: &Format,
+) -> io::Result<Vec<Vec<u8>>> {
     let mut sounds: Vec<_> = sources
         .iter()
         .enumerate()
-        .map(|(i, packets)| Sound {
-            snapshot,
-            packets: packets.iter(),
-            voice: voice.filter(|v| v.0 == i).map(|v| Voice::new(v.1)),
-            bytes: Vec::new(),
-            block: vec![0; SAMPLES],
-        })
+        .map(|(i, packets)| Sound::new(snapshot, packets, cleaned.take_if(|c| c.0 == i).map(|c| c.1)))
         .collect();
     let (mut left, mut failed) = (sources[0].len(), None);
     let mut read = |out: &mut Vec<i16>| {
         if left == 0 {
             return false;
         }
-        if let Err(e) = sounds.iter_mut().try_for_each(Sound::next) {
+        if let Err(e) = sounds.iter_mut().try_for_each(|s| s.load().map(drop)) {
             failed = Some(e);
             return false;
         }
@@ -223,16 +248,28 @@ fn write(
     let sources = aligned(&snapshot.packets, format.audio.len(), start, end);
     let mic = format.audio.iter().position(|name| name == MIC).filter(|_| voice.active());
     // Most players read the first track, so it holds everything.
-    let mut wanted: Vec<(&str, &[Vec<Packet>], _)> = Vec::new();
+    let mut wanted: Vec<(&str, &[Vec<Packet>], Option<usize>)> = Vec::new();
     if sources.len() > 1 {
-        wanted.push((MIX, &sources, mic.map(|i| (i, voice))));
+        wanted.push((MIX, &sources, mic));
     }
-    let alone = |i| (mic == Some(i)).then_some((0, voice));
+    let alone = |i| (mic == Some(i)).then_some(0);
     wanted.extend(format.audio.iter().zip(&sources).enumerate().map(|(i, (name, s))| (&name[..], std::slice::from_ref(s), alone(i))));
     let compressed: Vec<_> = std::thread::scope(|scope| {
         let snapshot = &snapshot;
-        let work = |s, voice| scope.spawn(move || compress(snapshot, s, voice, format));
-        let threads: Vec<_> = wanted.iter().filter(|w| w.1.first().is_some_and(|s| s.len() > 1)).map(|&(n, s, v)| (n, s, work(s, v))).collect();
+        let mut tracks = Vec::new();
+        let mut work = |s, mic: Option<usize>| {
+            let cleaned = mic.map(|place| {
+                let (send, blocks) = sync_channel(WAITING);
+                tracks.push(send);
+                (place, blocks)
+            });
+            scope.spawn(move || compress(snapshot, s, cleaned, format))
+        };
+        let threads: Vec<_> = wanted.iter().filter(|w| w.1.first().is_some_and(|s| s.len() > 1)).map(|&(n, s, m)| (n, s, work(s, m))).collect();
+        if let Some(mic) = mic.filter(|_| !tracks.is_empty()) {
+            let sound = Sound::new(snapshot, &sources[mic], None);
+            scope.spawn(move || clean(sound, voice, tracks).inspect_err(|e| crate::log!("micro : {e}")));
+        }
         threads.into_iter().map(|(n, s, thread)| (n, s[0][0].time, thread.join())).collect()
     });
     let mut sounds = Vec::new();

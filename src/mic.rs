@@ -24,16 +24,17 @@ struct Shared {
 pub struct Live(Arc<Shared>);
 
 impl Live {
-    pub fn start() -> Self {
+    /// `chosen`: as `audio::Config::mic`.
+    pub fn start(chosen: &str) -> Self {
         let shared = Arc::new(Shared::default());
-        let live = Self(shared.clone());
+        let (live, chosen) = (Self(shared.clone()), chosen.to_string());
         std::thread::spawn(move || {
             unsafe {
                 let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             }
             let mut voice = Voice::new(Filter::default());
             while !shared.stop.load(Relaxed) {
-                let result = crate::audio::listen(&shared.stop, |sound| {
+                let result = crate::audio::listen(&chosen, &shared.stop, |sound| {
                     shared.broken.store(false, Relaxed);
                     if let Some(level) = voice.measure(sound) {
                         let decibels = 20.0 * (level / 32768.0).max(1e-5).log10();

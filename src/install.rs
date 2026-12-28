@@ -282,7 +282,7 @@ pub fn uninstall() {
     // One by one: this folder belongs to Replik, but nothing else should go if
     // someone put their own files there.
     let data = system::data_folder();
-    for name in ["reglages.txt", "liens.txt", "retraits.txt", "ordres.txt", "replik.log", "maj.log", "nouveautes.txt"] {
+    for name in ["reglages.txt", "liens.txt", "retraits.txt", "ordres.txt", "replik.log", "maj.log", "nouveautes.txt", "medal.txt"] {
         let _ = fs::remove_file(data.join(name));
     }
     for name in ["discord", "envoi"] {

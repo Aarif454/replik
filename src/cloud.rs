@@ -117,21 +117,22 @@ pub fn forget_friend(code: &str, id: &str) -> io::Result<()> {
 }
 
 /// Puts a clip online, at full quality but with the full sound only.
-pub fn send(clip: &Path, code: &str, progress: &Arc<Progress>) -> io::Result<Link> {
+/// `name`: the file that the clip is named after.
+pub fn send(clip: &Path, name: &Path, code: &str, progress: &Arc<Progress>) -> io::Result<Link> {
     let folder = system::data_folder().join("envoi");
     fs::create_dir_all(&folder)?;
     let light = folder.join("clip.mp4");
     let result = share::lighten(clip, &light, share::NO_LIMIT, recode::recode, recode::resound, progress)
-        .and_then(|_| send_file(clip, &light, code, progress));
+        .and_then(|_| send_file(clip, name, &light, code, progress));
     let _ = fs::remove_dir_all(&folder);
     result
 }
 
-fn send_file(clip: &Path, light: &Path, code: &str, progress: &Arc<Progress>) -> io::Result<Link> {
+fn send_file(clip: &Path, name: &Path, light: &Path, code: &str, progress: &Arc<Progress>) -> io::Result<Link> {
     let mut file = File::open(light)?;
     let size = file.metadata()?.len();
     let (width, height, seconds) = cut::about(light)?;
-    let name = clip.file_stem().unwrap_or_default().to_string_lossy();
+    let name = name.file_stem().unwrap_or_default().to_string_lossy();
     let (game, taken) = crate::library::parts(&name);
     let about = json!({
         "jeu": game, "pris": taken, "secondes": seconds, "largeur": width, "hauteur": height, "taille": size,

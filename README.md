@@ -30,8 +30,9 @@ Replik garde en continu les dernières minutes de ta partie. Il vient de se pass
 |---|---|
 | 🎬 **Clips** | De 15 secondes à 5 minutes en arrière, jeu en plein écran ou en fenêtre |
 | 🎧 **Son** | Le jeu, ton micro et les applications choisies (Discord, musique…), chacun avec son volume |
-| 🎙️ **Micro** | Au choix : bruit de fond enlevé, micro coupé quand tu ne parles pas, avec jauge en direct et test |
+| 🎙️ **Micro** | Celui que tu veux. Au choix : bruit de fond enlevé, micro coupé quand tu ne parles pas, avec jauge en direct et test |
 | 📚 **Bibliothèque** | Tri par date, jeu ou taille, recherche, titres et favoris |
+| 📥 **Import Medal** | Tes clips Medal avec les autres, avec jeu, date et titre, sans les déplacer |
 | ✂️ **Découpe** | Avec aperçu, presque instantanée : l'essentiel n'est pas réencodé |
 | 🔗 **Partage** | Copie légère pour Discord, ou lien valable 5 jours, sans compte pour celui qui regarde |
 | 🔔 **Confirmation** | Message animé et son, à régler ou à couper |
@@ -77,7 +78,7 @@ La RAM et le processeur sont des écarts nets. Les FPS sont à prendre avec prud
 
 ## 🧩 Comment ça marche
 
-L'image est capturée et compressée par la carte graphique, sans passer par la RAM. Les dernières minutes vont dans un fichier de taille fixe sur le disque, et la touche les transforme en clip.
+L'image est capturée et compressée par la carte graphique, sans passer par la RAM. Les dernières minutes vont dans un fichier de taille fixe sur le disque, et la touche les transforme en clip. Le message et le son partent dès l'appui : c'est l'instant où le clip s'arrête.
 
 <details>
 <summary><b>Le rôle de chaque fichier</b></summary>
@@ -95,6 +96,7 @@ L'image est capturée et compressée par la carte graphique, sans passer par la 
 - `app.rs` et `tray.rs` : l'enregistreur, qui reste ouvert, et son icône.
 - `window.rs` : la fenêtre. C'est un processus à part, qui ne coûte rien une fois fermé.
 - `library.rs` : les clips du disque. Le titre donné par l'utilisateur est dans le nom du fichier (`Jeu – Titre date.mp4`) ; les favoris sont dans `favoris.txt`, à côté des clips.
+- `medal.rs` : les clips de Medal, lus sans jamais toucher à ses fichiers. Titres et favoris viennent de sa base SQLite, ouverte avec le `winsqlite3.dll` de Windows. Ce que l'utilisateur change ici est noté dans `medal.txt`, à côté des réglages.
 - `chime.rs` : le son de confirmation, celui de Replik (`chime.wav`) ou un fichier choisi, converti une fois en `son.wav`.
 - `logo.rs` : le logo, dessiné par le code à chaque taille.
 - `toast.rs` : le message animé à l'écran, dessiné par le processeur, sans rien garder ensuite.

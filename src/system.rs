@@ -12,6 +12,7 @@ use windows::Win32::System::Ole::{CF_HDROP, CF_UNICODETEXT};
 use windows::Win32::System::Registry::*;
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyNameTextW, MAPVK_VK_TO_VSC, MapVirtualKeyW};
 use windows::Win32::UI::Shell::*;
@@ -275,6 +276,14 @@ pub fn copy_file(path: &Path) -> Result<()> {
 }
 
 /// Asks for a folder. Blocks: not for the thread that draws.
+/// Room left for the user on the disk of this folder, which may not exist yet.
+pub fn free_space(folder: &Path) -> Option<u64> {
+    let there = folder.ancestors().find(|f| f.is_dir())?;
+    let mut free = 0;
+    unsafe { GetDiskFreeSpaceExW(&HSTRING::from(there), Some(&mut free), None, None).ok()? };
+    Some(free)
+}
+
 pub fn pick_folder(current: &Path) -> Option<PathBuf> {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);

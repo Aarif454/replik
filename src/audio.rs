@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc::{Sender, channel};
 use std::time::{Duration, Instant};
 
+use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Foundation::*;
 use windows::Win32::Media::Audio::*;
 use windows::Win32::Media::KernelStreaming::WAVE_FORMAT_EXTENSIBLE;
@@ -15,7 +16,7 @@ use windows::Win32::System::Com::StructuredStorage::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::Threading::*;
 use windows::Win32::System::Variant::VT_BLOB;
-use windows::core::{IUnknown, Interface, Ref, Result, implement};
+use windows::core::{HSTRING, IUnknown, Interface, PWSTR, Ref, Result, implement};
 
 use crate::clip::{AUDIO_FRAME, AUDIO_RATE, MIC};
 use crate::programs;
@@ -34,6 +35,9 @@ pub struct Config {
     /// 1.0 leaves the volume unchanged. No microphone when `None`.
     pub game_volume: f32,
     pub mic_volume: Option<f32>,
+    /// The microphone chosen by the user, as Windows numbers it, or nothing for
+    /// the one that Windows prefers.
+    pub mic: String,
     /// Other programs, by executable name.
     pub apps: Vec<(String, f32)>,
 }
@@ -130,29 +134,74 @@ unsafe fn process_client(pid: u32) -> Result<IAudioClient> {
     }
 }
 
-unsafe fn mic_client() -> Result<IAudioClient> {
+/// Takes the text away from Windows, which leaves it to us.
+unsafe fn owned(text: PWSTR) -> String {
     unsafe {
-        let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-        devices.GetDefaultAudioEndpoint(eCapture, eConsole)?.Activate(CLSCTX_ALL, None)
+        let copy = text.to_string().unwrap_or_default();
+        CoTaskMemFree(Some(text.0 as _));
+        copy
     }
 }
 
-unsafe fn open_mic(volume: f32, event: HANDLE) -> Result<Source> {
+/// The microphone to use now, and its number: the chosen one if it is plugged
+/// in, or the one that Windows prefers.
+unsafe fn find_mic(devices: &IMMDeviceEnumerator, chosen: &str) -> Result<(IMMDevice, String)> {
+    unsafe {
+        let there = |d: &IMMDevice| d.GetState().is_ok_and(|s| s == DEVICE_STATE_ACTIVE);
+        let mic = Some(chosen).filter(|c| !c.is_empty()).and_then(|c| devices.GetDevice(&HSTRING::from(c)).ok()).filter(there);
+        let mic = mic.map_or_else(|| devices.GetDefaultAudioEndpoint(eCapture, eConsole), Ok)?;
+        let id = owned(mic.GetId()?);
+        Ok((mic, id))
+    }
+}
+
+/// A microphone, as Windows numbers it and as people call it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Mic {
+    pub id: String,
+    pub name: String,
+}
+
+/// The one that Windows prefers, and all those that are plugged in.
+pub fn microphones() -> Result<(Option<Mic>, Vec<Mic>)> {
+    unsafe {
+        let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+        let about = |d: IMMDevice| -> Result<Mic> {
+            let name = d.OpenPropertyStore(STGM_READ)?.GetValue(&PKEY_Device_FriendlyName)?;
+            Ok(Mic { id: owned(d.GetId()?), name: owned(PropVariantToStringAlloc(&name)?) })
+        };
+        let list = devices.EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE)?;
+        let all = (0..list.GetCount()?).filter_map(|i| about(list.Item(i).ok()?).ok()).collect();
+        Ok((devices.GetDefaultAudioEndpoint(eCapture, eConsole).and_then(about).ok(), all))
+    }
+}
+
+unsafe fn open_mic(mic: &IMMDevice, volume: f32, event: HANDLE) -> Result<Source> {
     // Test helper: the sound of a program instead of someone's real voice.
     if let Some(pid) = std::env::var("REPLIK_MICRO").ok().and_then(|p| p.parse().ok()) {
         return unsafe { Source::start(process_client(pid)?, None, AUDCLNT_STREAMFLAGS_LOOPBACK, event, volume) };
     }
-    unsafe { Source::start(mic_client()?, None, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, event, volume) }
+    unsafe { Source::start(mic.Activate(CLSCTX_ALL, None)?, None, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, event, volume) }
 }
 
-/// Gives the sound of the microphone as it comes, in stereo, until `stop`.
-pub fn listen(stop: &AtomicBool, mut heard: impl FnMut(&[i16])) -> Result<()> {
+/// Gives the sound of the microphone as it comes, in stereo, until `stop` or
+/// until another microphone takes its place.
+pub fn listen(chosen: &str, stop: &AtomicBool, mut heard: impl FnMut(&[i16])) -> Result<()> {
     unsafe {
         let event = CreateEventW(None, false, false, None)?;
         let mut run = || {
-            let mut source = open_mic(1.0, event)?;
+            let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+            let (mic, id) = find_mic(&devices, chosen)?;
+            let mut source = open_mic(&mic, 1.0, event)?;
+            let mut checked = Instant::now();
             while !stop.load(Relaxed) {
                 WaitForSingleObject(event, 50);
+                if checked.elapsed() >= MIXER_CHECK {
+                    checked = Instant::now();
+                    if find_mic(&devices, chosen)?.1 != id {
+                        break;
+                    }
+                }
                 while source.packet()?.is_some() {
                     heard(&source.samples);
                 }
@@ -336,11 +385,18 @@ impl Aac {
     }
 }
 
+/// The game always comes before this thread.
+pub fn stay_behind() {
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
+}
+
 /// Compresses a whole track at once, without disturbing the game. See `clip::Encode`.
 pub fn compress(bitrate: u32, read: &mut dyn FnMut(&mut Vec<i16>) -> bool, out: &mut dyn FnMut(&[u8])) -> std::io::Result<()> {
     let mut run = || unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        stay_behind();
         let mut encoder = Aac::new(bitrate)?;
         let (mut block, mut at) = (Vec::new(), 0);
         while read(&mut block) {
@@ -354,7 +410,8 @@ pub fn compress(bitrate: u32, read: &mut dyn FnMut(&mut Vec<i16>) -> bool, out: 
 
 enum Kind {
     Game(u32),
-    Mic,
+    /// The one chosen by the user, or nothing, and the one being used.
+    Mic(String, String),
     /// The process being listened to, once the program is found.
     App(Option<u32>),
 }
@@ -378,7 +435,8 @@ impl Voice {
     unsafe fn open(&mut self, format: Option<WAVEFORMATEXTENSIBLE>, event: HANDLE) {
         let source = unsafe {
             match self.kind {
-                Kind::Mic => open_mic(self.volume, event),
+                // See `follow_mic`.
+                Kind::Mic(..) => return,
                 Kind::Game(pid) | Kind::App(Some(pid)) => {
                     process_client(pid).and_then(|c| Source::start(c, format, AUDCLNT_STREAMFLAGS_LOOPBACK, event, self.volume))
                 }
@@ -386,6 +444,28 @@ impl Voice {
             }
         };
         self.source = source.inspect_err(|e| crate::log!("son de {} indisponible : {e}", self.name)).ok();
+    }
+
+    /// Opens the microphone, again if it was unplugged or if another one takes
+    /// its place.
+    unsafe fn follow_mic(&mut self, devices: &IMMDeviceEnumerator, event: HANDLE) {
+        let Kind::Mic(chosen, used) = &mut self.kind else { return };
+        let found = unsafe { find_mic(devices, chosen) };
+        let id = found.as_ref().map_or(String::new(), |(_, id)| id.clone());
+        let new = *used != id;
+        if self.source.is_some() && !new {
+            return;
+        }
+        *used = id;
+        let source = found.and_then(|(mic, _)| unsafe { open_mic(&mic, self.volume, event) });
+        // Once for each microphone, and not at each try.
+        if new {
+            match &source {
+                Ok(_) => crate::log!("micro ouvert{}", if *used == *chosen || chosen.is_empty() { "" } else { ", a la place de celui qui est choisi" }),
+                Err(e) => crate::log!("micro indisponible : {e}"),
+            }
+        }
+        self.source = source.ok();
     }
 
     /// The sound reaches us after the slider of the volume mixer: without a
@@ -404,13 +484,13 @@ impl Voice {
 }
 
 /// Finds the programs that started, stopped, or had their volume changed.
-unsafe fn look_around(voices: &mut [Voice], format: Option<WAVEFORMATEXTENSIBLE>, event: HANDLE) {
+unsafe fn look_around(voices: &mut [Voice], devices: &IMMDeviceEnumerator, format: Option<WAVEFORMATEXTENSIBLE>, event: HANDLE) {
     let sliders = programs::sliders().unwrap_or_default();
     let has_apps = voices.iter().any(|v| matches!(v.kind, Kind::App(_)));
     let running = if has_apps { programs::running() } else { Vec::new() };
     for voice in voices {
         match voice.kind {
-            Kind::Mic => {}
+            Kind::Mic(..) => unsafe { voice.follow_mic(devices, event) },
             Kind::Game(pid) => {
                 let mine = sliders.iter().filter(|(p, _)| *p == pid).map(|(_, s)| *s);
                 voice.follow(mine.reduce(f32::max));
@@ -439,7 +519,7 @@ pub fn run(pid: u32, config: &Config, epoch: i64, stop: &AtomicBool, mut sink: i
         let format = output_format(&devices).ok();
         // In the same order as the tracks.
         let mut voices = vec![Voice::new("jeu", Kind::Game(pid), config.game_volume)];
-        voices.extend(config.mic_volume.map(|v| Voice::new("micro", Kind::Mic, v)));
+        voices.extend(config.mic_volume.map(|v| Voice::new("micro", Kind::Mic(config.mic.clone(), "?".into()), v)));
         voices.extend(config.apps.iter().map(|(name, volume)| Voice::new(name, Kind::App(None), *volume)));
         voices.iter_mut().for_each(|v| v.open(format, event));
 
@@ -450,7 +530,7 @@ pub fn run(pid: u32, config: &Config, epoch: i64, stop: &AtomicBool, mut sink: i
             WaitForSingleObject(event, 50);
             if checked.is_none_or(|t| t.elapsed() >= MIXER_CHECK) {
                 checked = Some(Instant::now());
-                look_around(&mut voices, format, event);
+                look_around(&mut voices, &devices, format, event);
             }
             for voice in &mut voices {
                 if let Some(s) = &mut voice.source

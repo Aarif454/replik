@@ -2,7 +2,8 @@
 //! one every two seconds: the pictures before the next one are encoded again,
 //! and everything else is copied as it is. Hiding them with an edit list would
 //! be simpler, but the players of Windows ignore it.
-//! Only reads the clips made by Replik.
+//! Reads the clips made by Replik, and those of Medal that keep their pictures
+//! in order.
 
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
@@ -127,26 +128,47 @@ fn codec(table: &[u8], timescale: u32) -> Option<Codec> {
         let entry = find(b"avc1")?;
         let short = |at: usize| Some(u16::from_be_bytes([*table.get(at)?, *table.get(at + 1)?]));
         let set = |at: usize| Some(table.get(at + 2..at + 2 + short(at)? as usize)?.to_vec());
+        // Ours have their sizes on four bytes, and the parts must agree.
+        if table.get(at + 4)? & 3 != 3 {
+            return None;
+        }
         let sps = set(at + 6)?;
         let pps = set(at + 6 + 2 + sps.len() + 1)?;
         return Some(Codec::H264 { width: short(entry + 24)?, height: short(entry + 26)?, sps, pps });
     }
-    let descriptor = table.get(find(b"esds")?..)?;
-    // Version, two nested headers, then the decoder: see `Track::sample_entry`.
-    let bitrate = u32_at(descriptor, 4 + 2 + 3 + 2 + 5)?;
-    let config = descriptor.get(4 + 2 + 3 + 2 + 5 + 8 + 2..)?.get(..2)?.to_vec();
-    Some(Codec::Aac { config, channels: 2, rate: timescale, bitrate })
+    let descriptor = table.get(find(b"esds")? + 4..)?;
+    // Nested one in the other, after the number of the track, then after the
+    // kind of sound, two sizes and two rates.
+    let decoder = nested(nested(descriptor, 3)?.get(3..)?, 4)?;
+    let bitrate = u32_at(decoder, 9)?;
+    let config = nested(decoder.get(13..)?, 5)?.to_vec();
+    if !(2..64).contains(&config.len()) {
+        return None;
+    }
+    let entry = find(b"mp4a")?;
+    let channels = u16::from_be_bytes([*table.get(entry + 16)?, *table.get(entry + 17)?]);
+    Some(Codec::Aac { config, channels, rate: timescale, bitrate })
 }
 
-fn track(b: &[u8]) -> Option<Stored> {
+/// What a descriptor of this kind holds. Its size takes one byte or several.
+fn nested(b: &[u8], kind: u8) -> Option<&[u8]> {
+    let (first, rest) = b.split_first()?;
+    let more = rest.iter().take(3).take_while(|b| **b & 0x80 != 0).count();
+    let size = rest.get(..=more)?.iter().fold(0usize, |n, b| n << 7 | (*b & 0x7F) as usize);
+    if *first == kind { rest.get(more + 1..)?.get(..size) } else { None }
+}
+
+/// A track, and when it starts, in seconds: before zero if its beginning is
+/// hidden. `clock`: ticks per second of the whole file.
+fn track(b: &[u8], clock: u32) -> Option<(Stored, f64)> {
     let header = inside(b, &[b"mdia", b"mdhd"])?;
     let name = inside(b, &[b"mdia", b"hdlr"])?.get(24..)?;
     let samples = inside(b, &[b"mdia", b"minf", b"stbl"])?;
-    if header.first() != Some(&1) || inside(samples, &[b"ctts"]).is_some() {
+    if inside(samples, &[b"ctts"]).is_some() {
         return None;
     }
     // Nothing could be placed in time without it.
-    let timescale = u32_at(header, 20).filter(|t| *t > 0)?;
+    let timescale = u32_at(header, if header.first() == Some(&1) { 20 } else { 12 }).filter(|t| *t > 0)?;
 
     let sizes = inside(samples, &[b"stsz"])?;
     if u32_at(sizes, 4)? != 0 {
@@ -171,8 +193,12 @@ fn track(b: &[u8]) -> Option<Stored> {
     let groups: Vec<_> = table(inside(samples, &[b"stsc"])?, 3)?.collect();
     let mut data = Vec::with_capacity(sizes.len());
     let mut left = sizes.iter();
-    for (i, chunk) in table(inside(samples, &[b"co64"])?, 2)?.enumerate() {
-        let mut at = (chunk[0] as u64) << 32 | chunk[1] as u64;
+    let chunks: Vec<_> = match inside(samples, &[b"co64"]) {
+        Some(long) => table(long, 2)?.collect(),
+        None => table(inside(samples, &[b"stco"])?, 1)?.collect(),
+    };
+    for (i, chunk) in chunks.into_iter().enumerate() {
+        let mut at = chunk.iter().fold(0u64, |n, part| n << 32 | *part as u64);
         let count = groups.iter().take_while(|g| g[0] as usize <= i + 1).last()?[1];
         for size in left.by_ref().take(count as usize) {
             data.push(Data::At(at));
@@ -183,13 +209,23 @@ fn track(b: &[u8]) -> Option<Stored> {
         return None;
     }
 
-    let mut start_ms = 0;
+    let mut begins = 0.0;
     if let Some(edits) = inside(b, &[b"edts", b"elst"]) {
-        for i in 0..u32_at(edits, 4)? as usize {
-            let line = 8 + i * 20;
-            match u64_at(edits, line + 8)? {
-                u64::MAX => start_ms = u64_at(edits, line)?,
-                0 => {}
+        let long = edits.first() == Some(&1);
+        let count = u32_at(edits, 4)?;
+        // A wait, then the part of the track that is shown.
+        if count > 2 {
+            return None;
+        }
+        for i in 0..count as usize {
+            let (length, from) = if long {
+                (u64_at(edits, 8 + i * 20)?, u64_at(edits, 16 + i * 20)? as i64)
+            } else {
+                (u32_at(edits, 8 + i * 12)? as u64, u32_at(edits, 12 + i * 12)? as i32 as i64)
+            };
+            match from {
+                -1 => begins += length as f64 / clock as f64,
+                from if from >= 0 => begins -= from as f64 / timescale as f64,
                 _ => return None,
             }
         }
@@ -198,32 +234,48 @@ fn track(b: &[u8]) -> Option<Stored> {
         name: String::from_utf8_lossy(name.strip_suffix(&[0]).unwrap_or(name)).into_owned(),
         codec: codec(inside(samples, &[b"stsd"])?, timescale)?,
         timescale,
-        start_ms,
+        start_ms: 0,
         enabled: inside(b, &[b"tkhd"])?.get(3)? & 1 != 0,
         samples: kept,
     };
-    Some(Stored { track, data })
+    Some((Stored { track, data }, begins))
 }
 
 pub fn read(file: &mut File) -> io::Result<Vec<Stored>> {
-    let unknown = || io::Error::other("ce fichier ne vient pas de Replik");
+    let unknown = || io::Error::other("Replik ne sait pas lire ce format de vidéo");
     let mut head = [0u8; 8];
     file.seek(SeekFrom::Start(0))?;
     let index = loop {
         file.read_exact(&mut head)?;
-        let size = u32::from_be_bytes([head[0], head[1], head[2], head[3]]) as u64;
-        if !(8..1 << 28).contains(&size) {
-            return Err(unknown());
-        }
+        let mut left = (u32::from_be_bytes([head[0], head[1], head[2], head[3]]) as u64).wrapping_sub(8);
         if &head[4..] == b"moov" {
-            let mut index = vec![0; size as usize - 8];
+            if left > 1 << 28 {
+                return Err(unknown());
+            }
+            let mut index = vec![0; left as usize];
             file.read_exact(&mut index)?;
             break index;
         }
-        file.seek(SeekFrom::Current(size as i64 - 8))?;
+        // Too big for four bytes: the size comes after the name.
+        if left == 1u64.wrapping_sub(8) {
+            let mut long = [0; 8];
+            file.read_exact(&mut long)?;
+            left = u64::from_be_bytes(long).wrapping_sub(16);
+        }
+        file.seek(SeekFrom::Current(i64::try_from(left).map_err(|_| unknown())?))?;
     };
-    let tracks = boxes(&index).into_iter().filter(|(kind, _)| kind == b"trak").map(|(_, b)| track(b));
-    let mut tracks: Vec<Stored> = tracks.collect::<Option<_>>().ok_or_else(unknown)?;
+    let clock = inside(&index, &[b"mvhd"]).and_then(|h| u32_at(h, if h.first() == Some(&1) { 20 } else { 12 }));
+    let clock = clock.filter(|c| *c > 0).ok_or_else(unknown)?;
+    let tracks = boxes(&index).into_iter().filter(|(kind, _)| kind == b"trak").map(|(_, b)| track(b, clock));
+    let tracks: Vec<(Stored, f64)> = tracks.collect::<Option<_>>().ok_or_else(unknown)?;
+    // Everything is placed after the first picture. A video cut by Medal hides
+    // its first pictures: they come back, and the sound still fits.
+    let origin = tracks.first().map_or(0.0, |t| t.1);
+    let place = |(mut stored, begins): (Stored, f64)| {
+        stored.track.start_ms = ((begins - origin).max(0.0) * 1000.0).round() as u64;
+        stored
+    };
+    let mut tracks: Vec<Stored> = tracks.into_iter().map(place).collect();
     // The last one may be the first sound listed again: see `mp4::layout`.
     if tracks.len() > 3 && tracks[tracks.len() - 1].data == tracks[1].data {
         tracks.pop();

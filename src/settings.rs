@@ -48,6 +48,10 @@ pub struct Settings {
     pub game_volume: u32,
     pub mic: bool,
     pub mic_volume: u32,
+    /// The chosen microphone, as Windows numbers it, and its name. Nothing for
+    /// the one that Windows prefers.
+    pub mic_device: String,
+    pub mic_name: String,
     /// Removes the background noise of the microphone.
     pub mic_clean: bool,
     /// Mutes the microphone when nobody talks louder than minus `mic_floor` decibels.
@@ -67,6 +71,8 @@ pub struct Settings {
     /// Name of the user's own sound, or nothing for the one of Replik.
     pub chime_name: String,
     pub games: Vec<GameChoice>,
+    /// Folder of the clips of Medal, shown among the others, or nothing.
+    pub medal: PathBuf,
     /// How the window arranges the clips.
     pub sort: Sort,
     /// Shows a message on the screen once the clip is saved.
@@ -82,6 +88,8 @@ impl Settings {
             game_volume: 100,
             mic: true,
             mic_volume: 100,
+            mic_device: String::new(),
+            mic_name: String::new(),
             mic_clean: false,
             mic_gate: false,
             mic_floor: 60,
@@ -95,6 +103,7 @@ impl Settings {
             chime_volume: 50,
             chime_name: String::new(),
             games: Vec::new(),
+            medal: PathBuf::new(),
             sort: Sort::Date,
             toast: true,
         }
@@ -117,6 +126,10 @@ impl Settings {
                 "volume_jeu" => number(&mut s.game_volume, 0, 400),
                 "micro" => s.mic = value == "oui",
                 "volume_micro" => number(&mut s.mic_volume, 0, 400),
+                "micro_choisi" => {
+                    let (device, name) = value.split_once(' ').unwrap_or_default();
+                    (s.mic_device, s.mic_name) = (device.into(), name.into());
+                }
                 "micro_sans_bruit" => s.mic_clean = value == "oui",
                 "micro_coupe_sans_voix" => s.mic_gate = value == "oui",
                 "seuil_micro" => number(&mut s.mic_floor, *MIC_FLOOR.start(), *MIC_FLOOR.end()),
@@ -144,6 +157,7 @@ impl Settings {
                 }
                 "son_choisi" => s.chime_name = value.into(),
                 "message_a_l_ecran" => s.toast = value == "oui",
+                "clips_medal" => s.medal = value.into(),
                 "tri" => s.sort = SORTS.iter().find(|n| n.1 == value).map_or(s.sort, |n| n.0),
                 "jeu" => {
                     if let Some((on, name)) = value.split_once(' ') {
@@ -167,15 +181,17 @@ impl Settings {
         let games: String = self.games.iter().map(|g| format!("jeu = {} {}\n", yes(g.on), g.name)).collect();
         format!(
             "duree = {}\ntouche = {}\ndossier = {}\nvolume_jeu = {}\nmicro = {}\nvolume_micro = {}\n\
-             micro_sans_bruit = {}\nmicro_coupe_sans_voix = {}\nseuil_micro = {}\n\
+             micro_choisi = {} {}\nmicro_sans_bruit = {}\nmicro_coupe_sans_voix = {}\nseuil_micro = {}\n\
              hauteur = {}\ndebit = {}\nimages_par_seconde = {}\ntaille_discord = {}\ncode_de_partage = {}\nson_de_confirmation = {}\n\
-             volume_son_clip = {}\nson_choisi = {}\nmessage_a_l_ecran = {}\ntri = {}\n{apps}{games}",
+             volume_son_clip = {}\nson_choisi = {}\nmessage_a_l_ecran = {}\nclips_medal = {}\ntri = {}\n{apps}{games}",
             self.seconds,
             self.key,
             self.folder.display(),
             self.game_volume,
             yes(self.mic),
             self.mic_volume,
+            self.mic_device,
+            self.mic_name,
             yes(self.mic_clean),
             yes(self.mic_gate),
             self.mic_floor,
@@ -188,6 +204,7 @@ impl Settings {
             self.chime_volume,
             self.chime_name,
             yes(self.toast),
+            self.medal.display(),
             SORTS.iter().find(|n| n.0 == self.sort).map_or("", |n| n.1),
         )
     }
@@ -224,11 +241,14 @@ impl Settings {
             chime_volume: 0,
             chime_name: String::new(),
             games: Vec::new(),
+            medal: PathBuf::new(),
             sort: Sort::Date,
             toast: false,
             mic_clean: false,
             mic_gate: false,
             mic_floor: 0,
+            // Only there to be shown.
+            mic_name: String::new(),
             ..s.clone()
         };
         kept(self) == kept(other)
@@ -271,10 +291,13 @@ mod tests {
             mic_clean: true,
             mic_gate: true,
             mic_floor: 40,
+            mic_device: "{0.0.1.0}.{ab-cd}".into(),
+            mic_name: "Micro (Casque = 2)".into(),
             chime: false,
             chime_volume: 12,
             chime_name: "Mon son = à moi.mp3".into(),
             code: "AbC123".into(),
+            medal: "D:\\Medal\\Été".into(),
             sort: Sort::Size,
             toast: false,
             games: vec![GameChoice { name: "Mon jeu".into(), on: true }, GameChoice { name: "vlc".into(), on: false }],
@@ -301,9 +324,10 @@ mod tests {
     #[test]
     fn only_some_changes_restart_the_recording() {
         let a = Settings::new("x".into());
-        assert!(a.records_like(&Settings { key: 1, discord: 50, mic_clean: true, mic_gate: true, mic_floor: 30, chime: false, chime_volume: 3, chime_name: "b".into(), sort: Sort::Game, toast: false, folder: "z".into(), ..a.clone() }));
+        assert!(a.records_like(&Settings { key: 1, discord: 50, mic_clean: true, mic_gate: true, mic_floor: 30, chime: false, chime_volume: 3, chime_name: "b".into(), sort: Sort::Game, toast: false, medal: "m".into(), folder: "z".into(), ..a.clone() }));
         assert!(!a.records_like(&Settings { seconds: 30, ..a.clone() }));
         assert!(!a.records_like(&Settings { mic: false, ..a.clone() }));
+        assert!(!a.records_like(&Settings { mic_device: "b".into(), ..a.clone() }));
     }
 
     #[test]

@@ -4,6 +4,8 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+use crate::medal::{self, Shelf};
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Item {
     pub path: PathBuf,
@@ -18,6 +20,8 @@ pub struct Item {
     pub cut: bool,
     /// Sent by a friend.
     pub received: bool,
+    /// Made with Medal, and left where Medal put it.
+    pub medal: bool,
     pub modified: SystemTime,
     /// What a search looks into, prepared once.
     words: String,
@@ -34,7 +38,11 @@ pub enum Sort {
 /// Lower case, without accents nor apostrophes, so that "evenement" finds
 /// "Événement" and "garrys" finds "Garry's Mod".
 fn plain(text: &str) -> String {
-    let simple = |c: char| match c {
+    text.chars().filter(|c| !matches!(c, '\'' | '’')).flat_map(char::to_lowercase).map(simple).collect()
+}
+
+fn simple(c: char) -> char {
+    match c {
         'à' | 'â' | 'ä' | 'á' | 'ã' | 'å' => 'a',
         'é' | 'è' | 'ê' | 'ë' => 'e',
         'î' | 'ï' | 'í' | 'ì' => 'i',
@@ -44,8 +52,7 @@ fn plain(text: &str) -> String {
         'ñ' => 'n',
         '\u{a0}' => ' ',
         c => c,
-    };
-    text.chars().filter(|c| !matches!(c, '\'' | '’')).flat_map(char::to_lowercase).map(simple).collect()
+    }
 }
 
 /// The words typed by the user, ready to be compared with the clips.
@@ -69,7 +76,7 @@ impl Item {
         let initials: String = letters.collect();
         let [year, month, day, ..] = self.date;
         let name = MONTHS[(month - 1).clamp(0, 11) as usize];
-        let more = [(self.cut, "coupé"), (self.received, "reçu")].iter().filter(|m| m.0).map(|m| m.1).collect::<Vec<_>>().join(" ");
+        let more = [(self.cut, "coupé"), (self.received, "reçu"), (self.medal, "medal")].iter().filter(|m| m.0).map(|m| m.1).collect::<Vec<_>>().join(" ");
         let words = format!("{} {} {initials} {day} {name} {year} {day:02}/{month:02}/{year} {more}", self.title, self.game);
         self.words = plain(&words);
         self
@@ -147,8 +154,12 @@ impl Filter {
     }
 }
 
-fn same(a: &str, b: &str) -> bool {
-    a == b || a.to_lowercase() == b.to_lowercase()
+/// The same game, whoever wrote its name: "Garry's Mod" is "garrysmod".
+pub fn same(a: &str, b: &str) -> bool {
+    fn letters(text: &str) -> impl Iterator<Item = char> {
+        text.chars().flat_map(char::to_lowercase).map(simple).filter(|c| c.is_alphanumeric())
+    }
+    a == b || (letters(a).next().is_some() && letters(a).eq(letters(b)))
 }
 
 /// Each game with its number of clips, in alphabetical order.
@@ -226,6 +237,48 @@ pub fn when(taken: [i64; 6], today: [i64; 3]) -> String {
     format!("{date} {hour:02}:{minute:02}")
 }
 
+/// Length of the video whose file starts with `head`.
+fn seconds(head: &[u8]) -> Option<u32> {
+    crate::mp4::duration_ms(head).map(|ms| (ms as f64 / 1000.0).round() as u32)
+}
+
+/// A video of Medal. `games`: the names that Replik already uses, and those of
+/// the folders of Medal.
+fn adopt(path: PathBuf, folder: &str, games: &[String], shelf: &Shelf, local: impl Fn(SystemTime) -> [i64; 6]) -> Option<Item> {
+    let file = path.metadata().ok()?;
+    let mut head = Vec::new();
+    std::fs::File::open(&path).ok()?.take(256).read_to_end(&mut head).ok()?;
+    let name = path.file_stem()?.to_string_lossy().into_owned();
+    let (about, parts, modified) = (shelf.about(&path), medal::name_parts(&name), file.modified().ok()?);
+    let game = if folder.is_empty() { parts.map_or("Medal", |p| p.0) } else { folder };
+    Some(Item {
+        game: games.iter().find(|g| same(g, game)).cloned().unwrap_or_else(|| game.to_string()),
+        title: about.title,
+        date: parts.map(|p| p.1).unwrap_or_else(|| local(about.made.unwrap_or(modified))),
+        seconds: seconds(&head).or(about.seconds),
+        bytes: file.len(),
+        cut: folder.is_empty(),
+        received: false,
+        medal: true,
+        modified,
+        path,
+        words: String::new(),
+    }
+    .prepare())
+}
+
+/// Where a clip of Medal would be if Replik had made it.
+pub fn own_path(item: &Item, folder: &Path) -> PathBuf {
+    if !item.medal {
+        return item.path.clone();
+    }
+    let game = crate::games::file_name(&item.game);
+    let [year, month, day, hour, minute, second] = item.date;
+    let mark = if item.cut { CUT } else { "" };
+    let name = format!("{game}{mark} {year:04}-{month:02}-{day:02} {hour:02}-{minute:02}-{second:02}.mp4");
+    titled(&Item { path: folder.join(&game).join(name), ..item.clone() }, &item.title)
+}
+
 fn read(path: PathBuf, inside: bool, local: impl Fn(SystemTime) -> [i64; 6]) -> Option<Item> {
     let about = path.metadata().ok()?;
     let mut head = Vec::new();
@@ -246,8 +299,9 @@ fn read(path: PathBuf, inside: bool, local: impl Fn(SystemTime) -> [i64; 6]) -> 
         title: title.to_string(),
         game,
         received,
+        medal: false,
         date: taken.filter(|_| !received).unwrap_or_else(|| local(modified)),
-        seconds: crate::mp4::duration_ms(&head).map(|ms| (ms as f64 / 1000.0).round() as u32),
+        seconds: seconds(&head),
         bytes: about.len(),
         modified,
         path,
@@ -344,7 +398,8 @@ impl Favorites {
     }
 
     fn save(&self) -> std::io::Result<()> {
-        let inside = self.clips.iter().filter_map(|c| c.strip_prefix(&self.folder).ok());
+        // Those of Medal are somewhere else, and keep their whole path.
+        let inside = self.clips.iter().map(|c| c.strip_prefix(&self.folder).unwrap_or(c));
         let mut lines: Vec<_> = inside.map(|c| format!("{}\n", c.display())).collect();
         lines.sort();
         let partial = self.folder.join(FAVORITES).with_extension("part");
@@ -377,11 +432,12 @@ pub fn cut_name(path: &Path) -> PathBuf {
 
 /// Clips are stored one folder deep, by game. Most recent first. Only what
 /// changed since `known` is opened. `local` gives the time on the user's clock.
-pub fn scan(folder: &Path, known: &[Item], local: impl Fn(SystemTime) -> [i64; 6]) -> Vec<Item> {
+pub fn scan(folder: &Path, medal: Option<&Shelf>, known: &[Item], local: impl Fn(SystemTime) -> [i64; 6]) -> Vec<Item> {
     let inside = |f: &Path| std::fs::read_dir(f).into_iter().flatten().flatten().collect::<Vec<_>>();
-    let mut files = Vec::new();
+    let (mut files, mut games) = (Vec::new(), Vec::new());
     for file in inside(folder) {
         if file.path().is_dir() {
+            games.push(file.file_name().to_string_lossy().into_owned());
             files.extend(inside(&file.path()).into_iter().map(|f| (f, true)));
         } else {
             files.push((file, false));
@@ -399,6 +455,30 @@ pub fn scan(folder: &Path, known: &[Item], local: impl Fn(SystemTime) -> [i64; 6
         match known.get(path.as_path()).filter(|k| about == Some((k.bytes, k.modified))) {
             Some(item) => items.push((*item).clone()),
             None => items.extend(read(path, inside, &local)),
+        }
+    }
+    // One folder inside the other would show some clips twice.
+    let apart = |s: &&Shelf| !s.folder.starts_with(folder) && !folder.starts_with(&s.folder);
+    if let Some(shelf) = medal.filter(apart) {
+        let videos = medal::videos(&shelf.folder);
+        games.extend(videos.iter().map(|v| v.1.clone()).filter(|g| !g.is_empty()));
+        games.dedup();
+        for (file, game) in videos {
+            let path = file.path();
+            if shelf.copied(&path) {
+                continue;
+            }
+            let about = file.metadata().ok().and_then(|m| Some((m.len(), m.modified().ok()?)));
+            match known.get(path.as_path()).filter(|k| about == Some((k.bytes, k.modified))) {
+                Some(item) => {
+                    let (mut item, title) = ((*item).clone(), shelf.about(&path).title);
+                    if item.title != title {
+                        item.renamed(path, &title);
+                    }
+                    items.push(item);
+                }
+                None => items.extend(adopt(path, &game, &games, shelf, &local)),
+            }
         }
     }
     items.sort_by(|a, b| (b.date, b.modified).cmp(&(a.date, a.modified)));
@@ -450,10 +530,10 @@ mod tests {
         assert!(free_name(&taken).ends_with("Reçus/Rust 2 2026-12-24 16-06-11.mp4"));
         assert_eq!(free_name(&root.join("libre.mp4")), root.join("libre.mp4"));
         let local = |_| [2026, 12, 30, 0, 0, 0];
-        let found = scan(&root, &[], local);
+        let found = scan(&root, None, &[], local);
         assert_eq!(found.iter().filter(|i| i.received).count(), 1);
         // Nothing changed: the same list, without opening the files again.
-        assert_eq!(scan(&root, &found, |_| panic!()), found);
+        assert_eq!(scan(&root, None, &found, |_| panic!()), found);
         // By the day it arrived, and not the one it was recorded.
         assert_eq!(found.iter().find(|i| i.received).unwrap().date, local(SystemTime::now()));
         assert_eq!(found.last().unwrap().game, "gmod");
@@ -461,6 +541,48 @@ mod tests {
         games.sort();
         std::fs::remove_dir_all(&root).unwrap();
         assert_eq!(games, ["Rust", "gmod", "renomme"]);
+    }
+
+    #[test]
+    fn the_clips_of_medal_join_the_others() {
+        let root = std::env::temp_dir().join(format!("replik-medal-{}", std::process::id()));
+        let (ours, theirs) = (root.join("Replik"), root.join("Medal"));
+        for folder in [ours.join("Garry's Mod"), theirs.join("Clips/Garrys Mod"), theirs.join("Edits"), theirs.join("Temp")] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let raw = theirs.join("Clips/Garrys Mod/MedalTVGarrysMod20251115173817297.mp4");
+        let edit = theirs.join("Edits/MedalTVGarrysMod20251115173817297-tr-edit.mp4");
+        for file in [&raw, &edit, &theirs.join("Edits/abc.jpg"), &theirs.join("Temp/MedalTVGarrysMod20251115173817297.mp4")] {
+            std::fs::write(file, b"video").unwrap();
+        }
+        let list = || scan(&ours, Some(&Shelf::new(theirs.clone())), &[], |_| [0; 6]);
+        let found = list();
+        assert_eq!(found.len(), 2);
+        // Under the name that Replik uses.
+        assert!(found.iter().all(|i| i.medal && i.game == "Garry's Mod" && i.date == [2025, 11, 15, 17, 38, 17]));
+        medal::set_title(&edit, "Saut	raté ?").unwrap();
+        let found = list();
+        let find = |p: &Path| found.iter().find(|i| i.path == p).unwrap();
+        assert!(find(&edit).cut && find(&edit).title == "Sautraté ?" && find(&raw).title.is_empty());
+        let own = own_path(find(&edit), &ours);
+        assert_eq!(own, ours.join("Garry's Mod/Garry's Mod – Sautraté coupé 2025-11-15 17-38-17.mp4"));
+        // Copied: it is ours, and Medal keeps its own.
+        assert_eq!(medal::copy(&edit, &own).unwrap(), own);
+        let found = list();
+        assert_eq!((found.len(), found.iter().filter(|i| i.medal).count(), edit.exists()), (2, 1, true));
+        let copy = found.iter().find(|i| !i.medal).unwrap();
+        assert!(copy.cut && copy.title == "Sautraté" && copy.date == [2025, 11, 15, 17, 38, 17]);
+        // A star on a clip that stays there is not lost.
+        let mut stars = Favorites::load(&ours);
+        stars.set(&raw, true).unwrap();
+        assert!(Favorites::load(&ours).has(&raw));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn games_are_the_same_however_they_are_written() {
+        assert!(same("Garry's Mod", "GarrysMod") && same("VALORANT", "Valorant") && same("Pokémon", "pokemon"));
+        assert!(!same("Rust", "Rust 2") && !same("??", "!!") && same("??", "??"));
     }
 
     #[test]
@@ -474,6 +596,7 @@ mod tests {
             bytes: 0,
             cut: false,
             received,
+            medal: false,
             modified: SystemTime::UNIX_EPOCH,
             words: String::new(),
         };
@@ -510,7 +633,7 @@ mod tests {
         let check = |name: &str, title: &str, expected: &str| {
             let path = root.join(name);
             std::fs::write(&path, b"x").unwrap();
-            let find = |p: &Path| scan(&root, &[], |_| [0; 6]).into_iter().find(|i| i.path == p).unwrap();
+            let find = |p: &Path| scan(&root, None, &[], |_| [0; 6]).into_iter().find(|i| i.path == p).unwrap();
             let before = find(&path);
             let to = titled(&before, title);
             assert_eq!(to.file_name().unwrap().to_str().unwrap(), expected);
@@ -565,7 +688,7 @@ mod tests {
     fn clip(game: &str, title: &str, bytes: u64) -> Item {
         let modified = SystemTime::UNIX_EPOCH;
         let (game, title, date) = (game.to_string(), title.to_string(), [2026, 12, 24, 0, 0, 0]);
-        Item { path: PathBuf::new(), game, title, date, seconds: None, bytes, cut: true, received: false, modified, words: String::new() }.prepare()
+        Item { path: PathBuf::new(), game, title, date, seconds: None, bytes, cut: true, received: false, medal: false, modified, words: String::new() }.prepare()
     }
 
     #[test]
