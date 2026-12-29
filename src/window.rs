@@ -1171,6 +1171,10 @@ impl Window {
             }
         });
         match answer {
+            Some((Answer::Play, path)) => {
+                let clip = self.clips.iter().flatten().find(|c| c.path == path);
+                system::play(&path, &clip.map_or(path.clone(), |c| library::own_path(c, &self.settings.folder)));
+            }
             Some((Answer::Cut, path)) => {
                 let clip = self.clips.iter().flatten().find(|c| c.path == path).cloned();
                 match clip.map(|c| (library::own_path(&c, &self.settings.folder), c)).map(|(own, c)| Editor::open(ui.ctx(), c, own)) {
@@ -1614,6 +1618,7 @@ impl eframe::App for Window {
 }
 
 enum Answer {
+    Play,
     Cut,
     Share(Way),
     CopyLink,
@@ -1716,7 +1721,7 @@ fn show_clip(
         }
     } else {
         if answer.clicked() {
-            system::open(&clip.path);
+            wanted = Some(Answer::Play);
         }
         let place = Rect::from_center_size(image.right_top() + vec2(-23.0, 23.0), Vec2::splat(30.0));
         let name = if state.favorite { "Retirer des favoris" } else { "Ajouter aux favoris" };

@@ -11,7 +11,8 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
-use windows::core::{BSTR, GUID, HSTRING, Result, implement};
+use windows::Win32::System::Variant::VT_CLSID;
+use windows::core::{BSTR, GUID, HSTRING, Interface, Result, implement};
 
 /// Pixels from left to right and top to bottom.
 pub struct Picture {
@@ -52,6 +53,8 @@ pub struct Player {
     screen: Option<Screen>,
     /// Moment of the last picture taken.
     seen: i64,
+    /// Whether the right sound has been chosen.
+    tuned: bool,
     /// Where to go once the current jump is over.
     wanted: Option<f64>,
     failed: Arc<AtomicBool>,
@@ -79,7 +82,7 @@ impl Player {
                 CoCreateInstance(&CLSID_MFMediaEngineClassFactory, None, CLSCTX_INPROC_SERVER)?;
             let engine = factory.CreateInstance(0, &attributes)?;
             engine.SetSource(&BSTR::from(path.display().to_string()))?;
-            Ok(Self { engine, device, context, screen: None, seen: -1, wanted: None, failed })
+            Ok(Self { engine, device, context, screen: None, seen: -1, tuned: false, wanted: None, failed })
         }
     }
 
@@ -116,6 +119,11 @@ impl Player {
             if self.engine.GetReadyState() < METADATA {
                 return None;
             }
+            if !std::mem::replace(&mut self.tuned, true)
+                && let Err(e) = self.tune()
+            {
+                crate::log!("choix du son : {e}");
+            }
             if let Some(time) = self.wanted
                 && !self.engine.IsSeeking().as_bool()
             {
@@ -129,6 +137,25 @@ impl Player {
             let picture = self.take().ok()?;
             self.seen = moment;
             Some(picture)
+        }
+    }
+
+    /// Plays the first sound of the file, which holds all the others. Windows
+    /// may choose another one.
+    unsafe fn tune(&self) -> Result<()> {
+        unsafe {
+            let engine: IMFMediaEngineEx = self.engine.cast()?;
+            let mut first = true;
+            for stream in 0..engine.GetNumberOfStreams()? {
+                let kind = engine.GetStreamAttribute(stream, &MF_MT_MAJOR_TYPE)?;
+                let kind = &kind.Anonymous.Anonymous;
+                if kind.vt != VT_CLSID || *(kind.Anonymous.puuid as *const GUID) != MFMediaType_Audio {
+                    continue;
+                }
+                engine.SetStreamSelection(stream, first)?;
+                first = false;
+            }
+            engine.ApplyStreamSelections()
         }
     }
 

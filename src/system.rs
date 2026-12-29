@@ -176,6 +176,36 @@ pub fn start_with_windows(exe: Option<PathBuf>) {
     }
 }
 
+/// Plays a clip in the default player, with all its sounds. `name`: the file
+/// that the clip is named after, for the copy that some clips need.
+pub fn play(clip: &Path, name: &Path) {
+    static BUSY: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let folder = data_folder().join("lecture");
+    // Two clips may have the same name, and one may change.
+    let about = clip.metadata().ok().map(|m| (m.len(), m.modified().ok()));
+    let mark = std::hash::BuildHasher::hash_one(&std::hash::BuildHasherDefault::<std::hash::DefaultHasher>::default(), (clip, about));
+    let place = folder.join(format!("{mark:016x}"));
+    let copy = place.join(name.file_name().unwrap_or_default());
+    let clip = clip.to_path_buf();
+    std::thread::spawn(move || {
+        // Clicked twice: the first click is enough.
+        let Ok(_busy) = BUSY.try_lock() else { return };
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        if !copy.exists() {
+            // One copy at a time. The player may still hold the last one.
+            let _ = std::fs::remove_dir_all(&folder);
+            let made = std::fs::create_dir_all(&place).and_then(|_| crate::cut::for_windows(&clip, &copy));
+            if !made.unwrap_or(false) {
+                // Better with one sound missing than not at all.
+                return open(&clip);
+            }
+        }
+        open(&copy);
+    });
+}
+
 /// Opens a clip in the default player, or a folder in the explorer.
 pub fn open(path: &Path) {
     unsafe {

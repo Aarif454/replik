@@ -242,6 +242,32 @@ fn track(b: &[u8], clock: u32) -> Option<(Stored, f64)> {
 }
 
 pub fn read(file: &mut File) -> io::Result<Vec<Stored>> {
+    read_all(file).map(|(tracks, _)| tracks)
+}
+
+/// Among several sounds, the players of Windows take the one that announces the
+/// highest bitrate, or the last one of those. With Medal it may be the game alone,
+/// while the first sound holds them all. Writes in `to` a copy with only that
+/// one. False if `from` is fine as it is.
+pub fn for_windows(from: &Path, to: &Path) -> io::Result<bool> {
+    let mut source = File::open(from)?;
+    let (mut tracks, again) = read_all(&mut source)?;
+    let others = tracks.iter().skip(2).map(bitrate).max();
+    let mix = tracks.get(1).map(bitrate);
+    if others.is_none() || mix > others || (again && mix == others) {
+        return Ok(false);
+    }
+    tracks.truncate(2);
+    write(source, to, &tracks).map(|_| true)
+}
+
+/// What a sound announces, whatever its real size.
+fn bitrate(sound: &Stored) -> u32 {
+    if let Codec::Aac { bitrate, .. } = sound.track.codec { bitrate } else { 0 }
+}
+
+/// The tracks, and whether the first sound is listed again at the end.
+fn read_all(file: &mut File) -> io::Result<(Vec<Stored>, bool)> {
     let unknown = || io::Error::other("Replik ne sait pas lire ce format de vidéo");
     let mut head = [0u8; 8];
     file.seek(SeekFrom::Start(0))?;
@@ -277,7 +303,8 @@ pub fn read(file: &mut File) -> io::Result<Vec<Stored>> {
     };
     let mut tracks: Vec<Stored> = tracks.into_iter().map(place).collect();
     // The last one may be the first sound listed again: see `mp4::layout`.
-    if tracks.len() > 3 && tracks[tracks.len() - 1].data == tracks[1].data {
+    let again = tracks.len() > 3 && tracks[tracks.len() - 1].data == tracks[1].data;
+    if again {
         tracks.pop();
     }
     // The clip of a friend may lie about where its data is.
@@ -290,7 +317,7 @@ pub fn read(file: &mut File) -> io::Result<Vec<Stored>> {
         return Err(unknown());
     }
     match tracks.first().map(|t| &t.track.codec) {
-        Some(Codec::H264 { .. }) => Ok(tracks),
+        Some(Codec::H264 { .. }) => Ok((tracks, again)),
         _ => Err(unknown()),
     }
 }
@@ -408,7 +435,12 @@ pub fn cut(from: &Path, to: &Path, start: f64, end: f64, recode: Recode) -> io::
 
 /// Writes a clip, taking the samples that did not change in `source`.
 pub fn write(mut source: File, to: &Path, kept: &[Stored]) -> io::Result<()> {
-    let tracks: Vec<Track> = kept.iter().map(|k| k.track.clone()).collect();
+    let mut tracks: Vec<Track> = kept.iter().map(|k| k.track.clone()).collect();
+    // Or Windows would play another one: see `for_windows`.
+    let highest = kept.iter().map(self::bitrate).max();
+    if let (Some(Track { codec: Codec::Aac { bitrate, .. }, .. }), Some(highest)) = (tracks.get_mut(1), highest) {
+        *bitrate = highest;
+    }
     let layout = mp4::layout(&tracks, (tracks.len() > 2).then_some(1));
 
     let partial = to.with_extension("part");
@@ -581,6 +613,37 @@ mod tests {
             }
         }
         let _ = (fs::remove_file(&path), fs::remove_file(&to));
+    }
+
+    #[test]
+    fn the_players_of_windows_get_the_whole_sound() {
+        let (ours, theirs, copy) = (temp("ours"), temp("theirs"), temp("whole"));
+        sample_clip(&ours);
+        assert!(!for_windows(&ours, &copy).unwrap() && !copy.exists());
+        // As Medal does: the mix is only the first sound.
+        let tracks = read(&mut File::open(&ours).unwrap()).unwrap();
+        let layout = mp4::layout(&tracks.iter().map(|t| t.track.clone()).collect::<Vec<_>>(), None);
+        super::copy(&mut File::open(&ours).unwrap(), &theirs, &layout, &tracks).unwrap();
+        assert!(for_windows(&theirs, &copy).unwrap());
+        let (before, after) = (numbers(&theirs), numbers(&copy));
+        assert_eq!(after, before[..2]);
+        assert_eq!(read(&mut File::open(&copy).unwrap()).unwrap()[1].track.name, "Tout");
+        // The mix already wins.
+        let set = |tracks: &mut [Stored], i: usize, to: u32| {
+            if let Codec::Aac { bitrate, .. } = &mut tracks[i].track.codec {
+                *bitrate = to;
+            }
+        };
+        let mut tracks = tracks;
+        set(&mut tracks, 1, 200_000);
+        let layout = mp4::layout(&tracks.iter().map(|t| t.track.clone()).collect::<Vec<_>>(), None);
+        super::copy(&mut File::open(&ours).unwrap(), &theirs, &layout, &tracks).unwrap();
+        assert!(!for_windows(&theirs, &copy).unwrap());
+        // And it still does in what Replik writes.
+        set(&mut tracks, 1, 100_000);
+        write(File::open(&ours).unwrap(), &theirs, &tracks).unwrap();
+        assert!(!for_windows(&theirs, &copy).unwrap());
+        [ours, theirs, copy].iter().for_each(|p| fs::remove_file(p).unwrap());
     }
 
     #[test]

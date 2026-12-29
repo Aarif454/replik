@@ -285,7 +285,7 @@ pub fn uninstall() {
     for name in ["reglages.txt", "liens.txt", "retraits.txt", "ordres.txt", "replik.log", "maj.log", "nouveautes.txt", "medal.txt"] {
         let _ = fs::remove_file(data.join(name));
     }
-    for name in ["discord", "envoi"] {
+    for name in ["discord", "envoi", "lecture"] {
         let _ = fs::remove_dir_all(data.join(name));
     }
     for file in fs::read_dir(&data).into_iter().flatten().flatten() {
